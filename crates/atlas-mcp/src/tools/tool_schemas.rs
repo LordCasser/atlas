@@ -148,7 +148,7 @@ fn make_graph_tools() -> Vec<Tool> {
         },
         Tool {
             name: "explore".into(),
-            description: "Symbol dossier: investigate a symbol's identity, source code, call evidence with callsite snippets, non-call relations (implements, extends, references, field access, etc.), file context (imports/exports/peers), and recommended next queries. For multi-hop graph traversal use atlas_calls.".into(),
+            description: "Symbol dossier: investigate a symbol's identity, source code, call evidence with callsite snippets, non-call relations (implements, extends, references, field access, etc.), file context (imports/exports/peers), and recommended next queries. For multi-hop graph traversal use calls.".into(),
             input_schema: ToolInputSchema::object(
                 json!({
                     "symbol": symbol_param_schema("Qualified symbol name. Ambiguous matches return candidates. Use SymbolSelector object for precise disambiguation."),
@@ -295,7 +295,7 @@ fn make_semantic_analysis_tools() -> Vec<Tool> {
             description: "Analyze a field's lifecycle within a function using CFG effect annotations (C/C++). Walks the control-flow graph to track a field through allocate → use → free transitions, detecting use-after-free, double-free, and missing-free patterns. Each transition includes owner-bound true/false/case/exception branch context. Triggers lazy structural extraction if CFG not yet built.".into(),
             input_schema: ToolInputSchema::object(
                 json!({
-                    "symbol": { "type": "string", "description": "Qualified function name to analyze (e.g. 'handle_request')" },
+                    "symbol": symbol_param_schema("Qualified function name to analyze (e.g. 'handle_request'). Use SymbolSelector object to disambiguate same-name functions across files."),
                     "field": { "type": "string", "description": "Field path to track (e.g. 'data->state.ptr' for C/C++ struct field access)" },
                     "include_roots": { "type": "array", "items": { "type": "string" }, "description": "Optional C/C++ include roots" },
                 }),
@@ -307,7 +307,7 @@ fn make_semantic_analysis_tools() -> Vec<Tool> {
             description: "Compare side effects of sibling branches (if/else, switch) within a function. Detects suspicious asymmetries — e.g., one branch frees a field but the other does not. Uses CFG effect annotations (C/C++ only initially).".into(),
             input_schema: ToolInputSchema::object(
                 json!({
-                    "symbol": { "type": "string", "description": "Qualified function name to analyze" },
+                    "symbol": symbol_param_schema("Qualified function name to analyze. Use SymbolSelector object to disambiguate same-name functions across files."),
                     "include_roots": { "type": "array", "items": { "type": "string" }, "description": "Optional C/C++ include roots" },
                 }),
                 Some(vec!["symbol".into()]),

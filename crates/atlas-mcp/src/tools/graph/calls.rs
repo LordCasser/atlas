@@ -1,8 +1,8 @@
 //! Call graph handlers: fixed one-hop callers/callees and bounded BFS expansion.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use atlas_engine::{EdgeKind, InvestigationFocus, SymbolId};
+use atlas_engine::{EdgeKind, InvestigationFocus, NodeIx, SymbolId};
 use serde_json::{Value, json};
 
 use super::{
@@ -56,7 +56,107 @@ fn resolve_call_edge_kinds(args: &serde_json::Value) -> Result<Vec<EdgeKind>, St
     Ok(kinds)
 }
 
+enum PendingCallNeighbor {
+    Graph(NodeIx),
+    Store(SymbolId),
+}
+
 impl ToolRouter {
+    /// Render a deduplicated sequence of 1-hop call neighbors (from `GraphSnapshot`
+    /// and/or SQLite `symbol_edges` / `candidate_edges`) using O(1) batched
+    /// `Store::find_symbols_by_ids` queries instead of per-neighbor N+1 lookups.
+    ///
+    /// Returns `(total_resolved_count, rendered_nodes_up_to_limit)` preserving
+    /// exact insertion order.
+    fn render_batched_call_neighbors(
+        &self,
+        snap: Option<&atlas_engine::GraphSnapshot>,
+        pending: Vec<PendingCallNeighbor>,
+        limit: usize,
+    ) -> (usize, Vec<serde_json::Value>) {
+        if pending.is_empty() {
+            return (0, Vec::new());
+        }
+        let project = self.project();
+
+        let store_ids: Vec<SymbolId> = pending
+            .iter()
+            .filter_map(|item| match item {
+                PendingCallNeighbor::Store(id) => Some(*id),
+                PendingCallNeighbor::Graph(_) => None,
+            })
+            .collect();
+        let store_symbols: HashMap<SymbolId, atlas_engine::SymbolDef> = if store_ids.is_empty() {
+            HashMap::new()
+        } else {
+            project
+                .store
+                .find_symbols_by_ids(&store_ids)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|sym| (sym.id, sym))
+                .collect()
+        };
+
+        let mut resolved: Vec<PendingCallNeighbor> = Vec::with_capacity(pending.len());
+        for item in pending {
+            match item {
+                PendingCallNeighbor::Graph(ix) => {
+                    if snap.is_some() {
+                        resolved.push(PendingCallNeighbor::Graph(ix));
+                    }
+                }
+                PendingCallNeighbor::Store(id) => {
+                    if store_symbols.contains_key(&id) {
+                        resolved.push(PendingCallNeighbor::Store(id));
+                    }
+                }
+            }
+        }
+
+        let total = resolved.len();
+        resolved.truncate(limit);
+
+        let graph_items: Vec<(NodeIx, Option<&str>)> = resolved
+            .iter()
+            .filter_map(|item| match item {
+                PendingCallNeighbor::Graph(ix) => Some((*ix, None)),
+                PendingCallNeighbor::Store(_) => None,
+            })
+            .collect();
+        let mut rendered_graph = match (snap, graph_items.is_empty()) {
+            (Some(s), false) => {
+                crate::tools::batch_node_json(&project.store_query_runtime, s, &graph_items)
+                    .into_iter()
+            }
+            _ => Vec::new().into_iter(),
+        };
+
+        let mut nodes = Vec::with_capacity(resolved.len());
+        for item in resolved {
+            match item {
+                PendingCallNeighbor::Graph(_) => {
+                    if let Some(node) = rendered_graph.next() {
+                        nodes.push(node);
+                    }
+                }
+                PendingCallNeighbor::Store(id) => {
+                    if let Some(sym) = store_symbols.get(&id) {
+                        nodes.push(json!({
+                            "name": sym.name,
+                            "qualified_name": sym.qualified_name,
+                            "kind": sym.kind.as_str(),
+                            "file": project.store_query_runtime.resolve_file_path(&sym.file_id),
+                            "line": sym.range.start_line,
+                            "signature": sym.signature,
+                        }));
+                    }
+                }
+            }
+        }
+        (total, nodes)
+    }
+
     fn candidate_outgoing_neighbors(
         &self,
         root_id: &SymbolId,
@@ -110,17 +210,41 @@ impl ToolRouter {
             .collect()
     }
 
-    fn symbol_json_by_id(&self, symbol_id: &SymbolId) -> Option<serde_json::Value> {
+    /// Store-indexed 1-hop neighbor lookup used in Focus mode when the
+    /// full in-memory `GraphSnapshot` has not yet been initialized.
+    /// Matches `GraphEngine::from_store(store, 0.3)` confidence and edge-kind
+    /// semantics without loading the entire repository graph.
+    fn store_one_hop_call_neighbors(
+        &self,
+        root_id: &SymbolId,
+        incoming: bool,
+        allowed_edge_kinds: &[EdgeKind],
+    ) -> Vec<SymbolId> {
+        const GRAPH_CONFIDENCE_THRESHOLD: f32 = 0.3;
         let project = self.project();
-        let sym = project.store.find_symbol_by_id(symbol_id).ok().flatten()?;
-        Some(json!({
-            "name": sym.name,
-            "qualified_name": sym.qualified_name,
-            "kind": sym.kind.as_str(),
-            "file": project.store_query_runtime.resolve_file_path(&sym.file_id),
-            "line": sym.range.start_line.saturating_add(1),
-            "signature": sym.signature,
-        }))
+        let edges = if incoming {
+            project.store.find_edges_by_target(root_id)
+        } else {
+            project.store.find_edges_by_source(root_id)
+        };
+        let Ok(edges) = edges else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for edge in edges {
+            if edge.confidence.as_f32() < GRAPH_CONFIDENCE_THRESHOLD {
+                continue;
+            }
+            if !is_allowed_edge(&edge.kind, allowed_edge_kinds) {
+                continue;
+            }
+            let neighbor = if incoming { edge.source } else { edge.target };
+            if seen.insert(neighbor) {
+                out.push(neighbor);
+            }
+        }
+        out
     }
 
     pub(crate) fn handle_callers(&self, args: &serde_json::Value) -> (String, bool) {
@@ -144,13 +268,20 @@ impl ToolRouter {
             );
         }
 
-        let resolution = match self.resolve_graph_symbol_with_focus_retry(
-            &input,
-            SymbolResolutionPolicy::Aggregate,
-            Some("incoming".to_string()),
-            None,
-            &include_roots,
-        ) {
+        let selector_file_id = self.resolve_selector_file_id(&input);
+        let (resolution, retry_focus, retry_warnings) = match self
+            .resolve_graph_symbol_with_focus_retry_and_intent(
+                &input,
+                SymbolResolutionPolicy::Aggregate,
+                atlas_engine::QueryIntent::Calls {
+                    symbol_name: qname.to_string(),
+                    file_id: selector_file_id,
+                    symbol_id: None,
+                    direction: Some("incoming".to_string()),
+                    depth: None,
+                },
+                &include_roots,
+            ) {
             Ok(r) => r,
             Err(e) => return (e, true),
         };
@@ -178,15 +309,18 @@ impl ToolRouter {
         self.update_investigation(InvestigationFocus::Symbol(sid));
         let lr = AnalysisEnvelope::new("calls", args).with_root_warnings(tool_warnings);
 
-        let intent = Some(atlas_engine::QueryIntent::Calls {
-            symbol_name: qname.to_string(),
-            file_id: self.resolve_selector_file_id(&input),
-            symbol_id: Some(sid),
-            direction: Some("incoming".to_string()),
-            depth: None, // fixed 1-hop regardless of client depth arg
-        });
-        let (focus_result, mut focus_warnings) =
-            self.prepare_focus_query_with_roots(intent, include_roots);
+        let (focus_result, mut focus_warnings) = if retry_focus.is_some() {
+            (retry_focus, retry_warnings)
+        } else {
+            let intent = Some(atlas_engine::QueryIntent::Calls {
+                symbol_name: qname.to_string(),
+                file_id: self.resolve_selector_file_id(&input),
+                symbol_id: Some(sid),
+                direction: Some("incoming".to_string()),
+                depth: None, // fixed 1-hop regardless of client depth arg
+            });
+            self.prepare_focus_query_with_roots(intent, include_roots)
+        };
 
         let has_repo_call_graph = {
             let active = self.project();
@@ -196,42 +330,54 @@ impl ToolRouter {
         };
 
         let project = self.project();
-        let graph = match project.graph_runtime.provider().graph_snapshot() {
-            Some(g) => g,
-            None => return ("Graph not initialized".to_string(), true),
-        };
-        let snap = graph.snapshot();
         let call_edge_kinds = DEFAULT_CALL_EDGES.to_vec();
 
         // Multi-root: union of callers from all matched SymbolIds, deduplicated.
+        // In Focus mode before full graph initialization, serve 1-hop calls
+        // directly from indexed SQLite `symbol_edges` without loading the
+        // entire repository graph snapshot.
         let mut seen: HashSet<SymbolId> = HashSet::new();
-        let mut all_callers: Vec<serde_json::Value> = Vec::new();
-        for &root_id in &symbol_ids {
-            let cg = graph.callers(&root_id);
-            for &ix in &cg.callers {
-                let caller_id = snap.node(ix).symbol_id;
-                if seen.insert(caller_id) {
-                    all_callers.push(crate::tools::node_json(
-                        &self.project().store_query_runtime,
-                        snap,
-                        ix,
-                        None,
-                    ));
+        let mut pending_callers: Vec<PendingCallNeighbor> = Vec::new();
+        let (total_callers, nodes) = if let Some(graph) =
+            project.graph_runtime.provider().graph_snapshot()
+        {
+            let snap = graph.snapshot();
+            for &root_id in &symbol_ids {
+                let cg = graph.callers(&root_id);
+                for &ix in &cg.callers {
+                    let caller_id = snap.node(ix).symbol_id;
+                    if seen.insert(caller_id) {
+                        pending_callers.push(PendingCallNeighbor::Graph(ix));
+                    }
                 }
-            }
-            if !has_repo_call_graph {
-                for caller_id in self.candidate_incoming_neighbors(&root_id, &call_edge_kinds) {
-                    if seen.insert(caller_id)
-                        && let Some(node) = self.symbol_json_by_id(&caller_id)
-                    {
-                        all_callers.push(node);
+                if !has_repo_call_graph {
+                    for caller_id in self.candidate_incoming_neighbors(&root_id, &call_edge_kinds) {
+                        if seen.insert(caller_id) {
+                            pending_callers.push(PendingCallNeighbor::Store(caller_id));
+                        }
                     }
                 }
             }
-        }
+            self.render_batched_call_neighbors(Some(snap), pending_callers, limit)
+        } else if !has_repo_call_graph {
+            for &root_id in &symbol_ids {
+                for caller_id in self.store_one_hop_call_neighbors(&root_id, true, &call_edge_kinds)
+                {
+                    if seen.insert(caller_id) {
+                        pending_callers.push(PendingCallNeighbor::Store(caller_id));
+                    }
+                }
+                for caller_id in self.candidate_incoming_neighbors(&root_id, &call_edge_kinds) {
+                    if seen.insert(caller_id) {
+                        pending_callers.push(PendingCallNeighbor::Store(caller_id));
+                    }
+                }
+            }
+            self.render_batched_call_neighbors(None, pending_callers, limit)
+        } else {
+            return ("Graph not initialized".to_string(), true);
+        };
         // ── callers ────────────────────────────────────────────────────
-        let total_callers = all_callers.len();
-        let nodes: Vec<_> = all_callers.into_iter().take(limit).collect();
 
         let mut resp = json!({
             "symbol": qname,
@@ -285,13 +431,20 @@ impl ToolRouter {
             );
         }
 
-        let resolution = match self.resolve_graph_symbol_with_focus_retry(
-            &input,
-            SymbolResolutionPolicy::Aggregate,
-            Some("outgoing".to_string()),
-            None,
-            &include_roots,
-        ) {
+        let selector_file_id = self.resolve_selector_file_id(&input);
+        let (resolution, retry_focus, retry_warnings) = match self
+            .resolve_graph_symbol_with_focus_retry_and_intent(
+                &input,
+                SymbolResolutionPolicy::Aggregate,
+                atlas_engine::QueryIntent::Calls {
+                    symbol_name: qname.to_string(),
+                    file_id: selector_file_id,
+                    symbol_id: None,
+                    direction: Some("outgoing".to_string()),
+                    depth: None,
+                },
+                &include_roots,
+            ) {
             Ok(r) => r,
             Err(e) => return (e, true),
         };
@@ -319,15 +472,18 @@ impl ToolRouter {
         self.update_investigation(InvestigationFocus::Symbol(sid));
         let lr = AnalysisEnvelope::new("calls", args).with_root_warnings(tool_warnings);
 
-        let intent = Some(atlas_engine::QueryIntent::Calls {
-            symbol_name: qname.to_string(),
-            file_id: self.resolve_selector_file_id(&input),
-            symbol_id: Some(sid),
-            direction: Some("outgoing".to_string()),
-            depth: None, // fixed 1-hop regardless of client depth arg
-        });
-        let (focus_result, mut focus_warnings) =
-            self.prepare_focus_query_with_roots(intent, include_roots);
+        let (focus_result, mut focus_warnings) = if retry_focus.is_some() {
+            (retry_focus, retry_warnings)
+        } else {
+            let intent = Some(atlas_engine::QueryIntent::Calls {
+                symbol_name: qname.to_string(),
+                file_id: self.resolve_selector_file_id(&input),
+                symbol_id: Some(sid),
+                direction: Some("outgoing".to_string()),
+                depth: None, // fixed 1-hop regardless of client depth arg
+            });
+            self.prepare_focus_query_with_roots(intent, include_roots)
+        };
 
         let has_repo_call_graph = {
             let active = self.project();
@@ -337,42 +493,52 @@ impl ToolRouter {
         };
 
         let project = self.project();
-        let graph = match project.graph_runtime.provider().graph_snapshot() {
-            Some(g) => g,
-            None => return ("Graph not initialized".to_string(), true),
-        };
-        let snap = graph.snapshot();
         let call_edge_kinds = DEFAULT_CALL_EDGES.to_vec();
 
         // Multi-root: union of callees from all matched SymbolIds, deduplicated.
         let mut seen: HashSet<SymbolId> = HashSet::new();
-        let mut all_callees: Vec<serde_json::Value> = Vec::new();
-        for &root_id in &symbol_ids {
-            let cg = graph.callees(&root_id);
-            for &ix in &cg.callees {
-                let callee_id = snap.node(ix).symbol_id;
-                if seen.insert(callee_id) {
-                    all_callees.push(crate::tools::node_json(
-                        &self.project().store_query_runtime,
-                        snap,
-                        ix,
-                        None,
-                    ));
+        let mut pending_callees: Vec<PendingCallNeighbor> = Vec::new();
+        let (total_callees, nodes) = if let Some(graph) =
+            project.graph_runtime.provider().graph_snapshot()
+        {
+            let snap = graph.snapshot();
+            for &root_id in &symbol_ids {
+                let cg = graph.callees(&root_id);
+                for &ix in &cg.callees {
+                    let callee_id = snap.node(ix).symbol_id;
+                    if seen.insert(callee_id) {
+                        pending_callees.push(PendingCallNeighbor::Graph(ix));
+                    }
                 }
-            }
-            if !has_repo_call_graph {
-                for callee_id in self.candidate_outgoing_neighbors(&root_id, &call_edge_kinds) {
-                    if seen.insert(callee_id)
-                        && let Some(node) = self.symbol_json_by_id(&callee_id)
-                    {
-                        all_callees.push(node);
+                if !has_repo_call_graph {
+                    for callee_id in self.candidate_outgoing_neighbors(&root_id, &call_edge_kinds) {
+                        if seen.insert(callee_id) {
+                            pending_callees.push(PendingCallNeighbor::Store(callee_id));
+                        }
                     }
                 }
             }
-        }
+            self.render_batched_call_neighbors(Some(snap), pending_callees, limit)
+        } else if !has_repo_call_graph {
+            for &root_id in &symbol_ids {
+                for callee_id in
+                    self.store_one_hop_call_neighbors(&root_id, false, &call_edge_kinds)
+                {
+                    if seen.insert(callee_id) {
+                        pending_callees.push(PendingCallNeighbor::Store(callee_id));
+                    }
+                }
+                for callee_id in self.candidate_outgoing_neighbors(&root_id, &call_edge_kinds) {
+                    if seen.insert(callee_id) {
+                        pending_callees.push(PendingCallNeighbor::Store(callee_id));
+                    }
+                }
+            }
+            self.render_batched_call_neighbors(None, pending_callees, limit)
+        } else {
+            return ("Graph not initialized".to_string(), true);
+        };
         // ── callees ────────────────────────────────────────────────────
-        let total_callees = all_callees.len();
-        let nodes: Vec<_> = all_callees.into_iter().take(limit).collect();
         let (unresolved_callees, total_unresolved_callees) =
             self.unresolved_call_refs_json(&symbol_ids, limit);
 
@@ -440,13 +606,20 @@ impl ToolRouter {
         } else {
             Some(direction.to_string())
         };
-        let resolution = match self.resolve_graph_symbol_with_focus_retry(
-            &input,
-            SymbolResolutionPolicy::Aggregate,
-            retry_direction.clone(),
-            Some(depth),
-            &include_roots,
-        ) {
+        let selector_file_id = self.resolve_selector_file_id(&input);
+        let (resolution, retry_focus, retry_warnings) = match self
+            .resolve_graph_symbol_with_focus_retry_and_intent(
+                &input,
+                SymbolResolutionPolicy::Aggregate,
+                atlas_engine::QueryIntent::Calls {
+                    symbol_name: qname.to_string(),
+                    file_id: selector_file_id,
+                    symbol_id: None,
+                    direction: retry_direction.clone(),
+                    depth: Some(depth),
+                },
+                &include_roots,
+            ) {
             Ok(r) => r,
             Err(e) => return (e, true),
         };
@@ -475,15 +648,18 @@ impl ToolRouter {
         self.update_investigation(InvestigationFocus::Symbol(sid));
         let lr = AnalysisEnvelope::new("calls", args).with_root_warnings(root_warnings);
 
-        let intent = Some(atlas_engine::QueryIntent::Calls {
-            symbol_name: qname.to_string(),
-            file_id: self.resolve_selector_file_id(&input),
-            symbol_id: Some(sid),
-            direction: retry_direction,
-            depth: Some(depth),
-        });
-        let (focus_result, lazy_warnings) =
-            self.prepare_focus_query_with_roots(intent, include_roots);
+        let (focus_result, lazy_warnings) = if retry_focus.is_some() {
+            (retry_focus, retry_warnings)
+        } else {
+            let intent = Some(atlas_engine::QueryIntent::Calls {
+                symbol_name: qname.to_string(),
+                file_id: self.resolve_selector_file_id(&input),
+                symbol_id: Some(sid),
+                direction: retry_direction,
+                depth: Some(depth),
+            });
+            self.prepare_focus_query_with_roots(intent, include_roots)
+        };
 
         let project = self.project();
         let graph = match project.graph_runtime.provider().graph_snapshot() {
@@ -497,7 +673,7 @@ impl ToolRouter {
         let mut total_nodes = 0usize;
 
         // Hop 0: all root symbol(s)
-        let mut root_nodes: Vec<serde_json::Value> = Vec::new();
+        let mut root_items: Vec<(NodeIx, Option<&str>)> = Vec::new();
         let mut visited: HashSet<SymbolId> = HashSet::new();
         let mut frontier: Vec<SymbolId> = Vec::new();
         for &root_id in &symbol_ids {
@@ -505,17 +681,14 @@ impl ToolRouter {
                 break;
             }
             if let Some(ix) = snap.id_to_idx.get(&root_id).copied() {
-                root_nodes.push(crate::tools::node_json(
-                    &self.project().store_query_runtime,
-                    snap,
-                    ix,
-                    None,
-                ));
+                root_items.push((ix, None));
                 visited.insert(root_id);
                 frontier.push(root_id);
                 total_nodes += 1;
             }
         }
+        let root_nodes =
+            crate::tools::batch_node_json(&self.project().store_query_runtime, snap, &root_items);
         if root_nodes.is_empty() {
             return (
                 format!("symbol '{qname}' not found in graph snapshot"),

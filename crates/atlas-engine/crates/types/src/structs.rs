@@ -210,11 +210,6 @@ pub enum KnownGap {
         candidates: usize,
         action: String,
     },
-    /// Coverage percentage as integer 0–100 (avoids floating-point Eq issue).
-    SymbolHintsIncomplete {
-        name: String,
-        coverage_pct: u32,
-    },
     VisibilityHidden {
         symbol: String,
         reason: String,

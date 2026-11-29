@@ -42,6 +42,59 @@ pub enum Direction {
     Both,
 }
 
+/// Bitmask describing which analytical directions/layers a [`HotRegion`] has
+/// already covered so an outgoing-only closure never suppresses an incoming or
+/// dataflow query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RegionCoverage(u8);
+
+impl RegionCoverage {
+    pub const NONE: Self = Self(0);
+    pub const OUTGOING: Self = Self(1 << 0);
+    pub const INCOMING: Self = Self(1 << 1);
+    pub const TYPE: Self = Self(1 << 2);
+    pub const DATAFLOW: Self = Self(1 << 3);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Derive covered directions from closure expansion strategies and whether
+    /// dataflow was materialized for this closure.
+    pub fn from_strategies(strategies: &[ClosureStrategy], has_dataflow: bool) -> Self {
+        let mut mask = if has_dataflow {
+            Self::DATAFLOW
+        } else {
+            Self::NONE
+        };
+        for strategy in strategies {
+            match strategy {
+                ClosureStrategy::CallGraph { direction, .. } => match direction {
+                    Direction::Outgoing => mask = mask.union(Self::OUTGOING),
+                    Direction::Incoming => mask = mask.union(Self::INCOMING),
+                    Direction::Both => mask = mask.union(Self::OUTGOING).union(Self::INCOMING),
+                },
+                ClosureStrategy::TypeGraph { .. } => mask = mask.union(Self::TYPE),
+                ClosureStrategy::ImportNeighborhood { .. }
+                | ClosureStrategy::SameDirectory
+                | ClosureStrategy::StateChannel => {}
+            }
+        }
+        mask
+    }
+}
+
 // ---------------------------------------------------------------------------
 // FocusSeed — what the user is looking at
 // ---------------------------------------------------------------------------
@@ -69,6 +122,11 @@ pub enum FocusSeed {
     },
     /// An entire file.
     File { file_id: FileId, language: Language },
+    /// An explicit bounded batch of files to materialize without directory fanout.
+    Files {
+        file_ids: Vec<FileId>,
+        language: Language,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -169,6 +227,9 @@ impl FocusWindow {
 pub struct FocusClosure {
     pub seed: FocusSeed,
     pub files: HashSet<FileId>,
+    /// Files materialized only to the boundary (`resolution_symbols`) layer
+    /// for import resolution; strictly disjoint from `files`.
+    pub boundary_files: HashSet<FileId>,
     pub symbols: HashSet<SymbolId>,
     pub visited: HashSet<FileId>,
     pub gaps: Vec<KnownGap>,
@@ -182,6 +243,7 @@ impl FocusClosure {
         FocusClosure {
             seed: seed.clone(),
             files: HashSet::new(),
+            boundary_files: HashSet::new(),
             symbols: HashSet::new(),
             visited: HashSet::new(),
             gaps: Vec::new(),
@@ -191,7 +253,14 @@ impl FocusClosure {
 
     pub fn mark_extracted(&mut self, file_id: FileId, _precision: &AnswerQuality) {
         self.files.insert(file_id);
+        self.boundary_files.remove(&file_id);
         self.visited.insert(file_id);
+    }
+
+    pub fn mark_boundary(&mut self, file_id: FileId) {
+        if !self.files.contains(&file_id) {
+            self.boundary_files.insert(file_id);
+        }
     }
 
     pub fn record_gap(&mut self, gap: KnownGap) {

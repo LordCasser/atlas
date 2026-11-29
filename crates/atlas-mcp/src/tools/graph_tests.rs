@@ -746,6 +746,90 @@ fn calls_invalid_include_roots_returns_warning() {
     );
 }
 
+#[test]
+fn focus_one_hop_calls_store_fast_path_matches_graph_engine() {
+    use atlas_engine::{Confidence, EdgeId, EdgeKind, Provenance, RawEdge};
+
+    let store = test_store();
+    let caller_id = insert_test_symbol(&store, "src/caller.ts", "entryCaller");
+    let mid_id = insert_test_symbol(&store, "src/mid.ts", "midHub");
+    let callee_id = insert_test_symbol(&store, "src/callee.ts", "leafCallee");
+    let low_conf_id = insert_test_symbol(&store, "src/low.ts", "lowConfLeaf");
+
+    store
+        .insert_edges(&[
+            RawEdge::new(
+                EdgeId::generate(&caller_id, &mid_id, "calls", None, "tree_sitter"),
+                caller_id,
+                mid_id,
+                EdgeKind::Calls,
+                Confidence::new(0.9),
+                Provenance::TreeSitter,
+            ),
+            RawEdge::new(
+                EdgeId::generate(&mid_id, &callee_id, "calls", None, "tree_sitter"),
+                mid_id,
+                callee_id,
+                EdgeKind::Calls,
+                Confidence::new(0.85),
+                Provenance::TreeSitter,
+            ),
+            // Below GraphEngine's 0.3 threshold -> both paths must exclude it
+            RawEdge::new(
+                EdgeId::generate(&mid_id, &low_conf_id, "calls", None, "heuristic"),
+                mid_id,
+                low_conf_id,
+                EdgeKind::Calls,
+                Confidence::new(0.1),
+                Provenance::Heuristic,
+            ),
+        ])
+        .unwrap();
+
+    // 1. Focus mode, GraphState NOT initialized -> Store 1-hop fast path.
+    let router = test_router(store.clone());
+    assert!(!router.project().graph_runtime.provider().is_initialized());
+
+    let out_args = json!({"symbol": "midHub", "direction": "outgoing"});
+    let in_args = json!({"symbol": "midHub", "direction": "incoming"});
+
+    let (fast_out_str, fast_out_err) = router.handle_calls(&out_args);
+    assert!(!fast_out_err, "fast outgoing failed: {fast_out_str}");
+    assert!(
+        !router.project().graph_runtime.provider().is_initialized(),
+        "Focus 1-hop outgoing calls must not force GraphSnapshot initialization"
+    );
+    let (fast_in_str, fast_in_err) = router.handle_calls(&in_args);
+    assert!(!fast_in_err, "fast incoming failed: {fast_in_str}");
+    assert!(
+        !router.project().graph_runtime.provider().is_initialized(),
+        "Focus 1-hop incoming calls must not force GraphSnapshot initialization"
+    );
+
+    // 2. Initialize full GraphSnapshot -> GraphEngine path.
+    router.ensure_graph_initialized().unwrap();
+    assert!(router.project().graph_runtime.provider().is_initialized());
+
+    let (graph_out_str, graph_out_err) = router.handle_calls(&out_args);
+    assert!(!graph_out_err, "graph outgoing failed: {graph_out_str}");
+    let (graph_in_str, graph_in_err) = router.handle_calls(&in_args);
+    assert!(!graph_in_err, "graph incoming failed: {graph_in_str}");
+
+    let fast_out: serde_json::Value = serde_json::from_str(&fast_out_str).unwrap();
+    let graph_out: serde_json::Value = serde_json::from_str(&graph_out_str).unwrap();
+    assert_eq!(fast_out["total_callees"], 1);
+    assert_eq!(fast_out["total_callees"], graph_out["total_callees"]);
+    assert_eq!(fast_out["returned"], graph_out["returned"]);
+    assert_eq!(fast_out["callees"], graph_out["callees"]);
+
+    let fast_in: serde_json::Value = serde_json::from_str(&fast_in_str).unwrap();
+    let graph_in: serde_json::Value = serde_json::from_str(&graph_in_str).unwrap();
+    assert_eq!(fast_in["total_callers"], 1);
+    assert_eq!(fast_in["total_callers"], graph_in["total_callers"]);
+    assert_eq!(fast_in["returned"], graph_in["returned"]);
+    assert_eq!(fast_in["callers"], graph_in["callers"]);
+}
+
 // ── handle_explore tests ───────────────────────────────────────────
 
 #[test]
@@ -1550,6 +1634,7 @@ fn apply_focus_to_lr_is_noop_with_no_focus_data() {
         quality: None,
         gaps: vec![],
         pending_closure_ids: vec![],
+        warming_closure_ids: vec![],
         pending_extraction_job_ids: vec![],
         closure_id: None,
         seed_symbol_id: None,

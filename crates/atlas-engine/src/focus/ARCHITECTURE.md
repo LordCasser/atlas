@@ -7,11 +7,28 @@ control plane that keeps hot regions around the user's current investigation and
 uses those regions to decide what should be analyzed next.
 
 Foreground preparation builds a bounded minimal closure and enqueues tracked
-refinement. MCP gives that tracked work one 18-second interactive window. If the
-required fact layer is still unavailable at the deadline, the public response
-contains only a resumable query ticket and the pending reason; provisional
-query data is never published. The same background job continues after the
-response and `resume_query` replays the original query snapshot.
+refinement. `FocusResult` strictly separates query-blocking closures
+(`pending_closure_ids`) from speculative background warming
+(`warming_closure_ids`):
+
+- Foreground-complete intents (`SymbolDetail`, `TracePoint`, 1-hop
+  `Calls(outgoing)` with `ImportNeighborhood { depth: 2 }`, and
+  `SemanticFunction` when single-function foreground dataflow completes within
+  its 8-second budget) return an empty `pending_closure_ids` immediately and
+  push speculative neighborhood expansion into `warming_closure_ids` at
+  `FocusPriority::Recent`.
+- Query-blocking closures remain in `pending_closure_ids` and are awaited by
+  MCP's 18-second interactive gate via `JobTracker`'s event-driven `Condvar`
+  (no fixed polling sleep). If the required fact layer is still unavailable at
+  the deadline, the public response contains only a resumable query ticket and
+  the pending reason; provisional query data is never published. The same
+  background job continues after the response and `resume_query` replays the
+  original query snapshot.
+- `FocusScheduler` wakes via `Condvar` (zero 500ms idle polling), preempts
+  `Recent`/`Speculative` warming and Bootstrap Tier 1 bloom writes via
+  `ProjectWriteCoordinator`'s cooperative cancellation flag whenever a
+  foreground query enters `FocusRuntime::prepare`, and aborts in-flight jobs
+  immediately on shutdown.
 
 Query strength is a control-plane input, represented once by `QueryNeed`:
 
@@ -36,13 +53,44 @@ Sync-priority Focus closure so the job remains pending through dataflow
 materialization. Point trace remains structural; caller/forward trace use the
 cross-file call-graph profile.
 
-Hot regions are hierarchical:
+Hot regions are hierarchical and explicitly tracked by `HotRegionTracker`:
 
-- Seed level: the exact file, symbol, or source position the user queried.
-- Local level: the synchronous closure built inside the foreground budget.
-- Boundary level: files reached by the local closure and likely to be touched by
-  the next query.
-- Expanded level: background work grown from a boundary hit.
+- `core_files`: structurally materialized files inside the hot region.
+- `boundary_files`: outer frontier files (such as `resolution_symbols` import
+  dependencies) strictly disjoint from `core_files`; promoting a file to
+  structural facts migrates it from `boundary_files` into `core_files`.
+- `coverage_mask` (`RegionCoverage` bitmask: `OUTGOING | INCOMING | TYPE |
+  DATAFLOW`): ensures an outgoing-only closure never falsely suppresses a
+  subsequent incoming or dataflow query.
+- Background reflow & `Investigation` warming: completed background closures
+  push `(seed_file_id, core_files, boundary_files, coverage_mask, depth)` back
+  through `JobTracker` into `HotRegionTracker`, and MCP `InvestigationState`
+  updates submit deduplicated, bounded files into the preemptible `Recent`
+  warming lane.
+
+In-process discovery and materialization pipeline:
+
+- Zero external CLI binaries: `filesync` discovers files with the pure-Rust
+  `ignore` crate (`.gitignore`, `.git/info/exclude`, `.atlasignore`, and
+  subtree rooting), and `candidate_scanner` replaces external `rg` with a
+  3-tier in-process L0 path ranking + L2 persisted 256-byte dual-mode
+  `TokenBloom` (`file_inventory.token_bloom`, exact token + 3-gram) + L1 Rayon
+  + `memchr`/`aho-corasick` byte scan with legacy encoding decoding.
+- Cold non-`@Decorator` `ScopedSearch` uses exhaustive in-process `TokenBloom`
+  + SIMD pre-filtering over a complete scope inventory: when matched candidates
+  needing extraction are `<= 32`, Rayon extracts their `ResolutionSymbols` in
+  parallel and commits in a single transaction, returning `complete` on the
+  first call. Over-cap deferred files warm in bounded file-only batches
+  (`FocusSeed::Files`, no `SameDirectory` 100-file fanout).
+- Multi-file closure materialization runs Rayon parallel extraction with
+  single-transaction SQLite batch commits (skipping 4 cross-table invalidation
+  subqueries on cold first-time writes), Semi-Naive incremental closure
+  resolution (`ClosureResolutionCache`), and single-SQL JOIN edge building in
+  `FocusGraphBuilder`.
+- `ExtractionMode::LazyDataflow` prunes unrelated sibling function bodies
+  during CFG construction, `QueryCursor::set_byte_range` dataflow capture, and
+  lexical binding extraction while preserving module-level and enclosing-scope
+  bindings.
 
 The expanded region is derived from the query dependency shape, not merely the
 seed directory. Cross-file trace adds bidirectional call and type frontiers plus
@@ -77,11 +125,16 @@ Scheduler queues execute work, but they do not decide region strategy. Region
 state, boundary detection, and expansion policy belong in `FocusRuntime` so MCP
 tools get a single control-plane entry point.
 
-Bootstrap may populate an empty store, but it must not start project-wide work
-when persistent file inventory or source facts already exist. Closure resolution
-uses indexed exact-name lookup for its local fallback; it must not build the
-project-wide in-memory symbol index. Import scope, source path classification,
-and proximity roots are computed once per source file, not once per reference.
+Bootstrap populates `file_inventory` (Tier 0, cancellable parallel `ignore`
+discovery + single-transaction batch insert) and opportunistically backfills
+`file_inventory.token_bloom` (Tier 1, yielding while foreground queries are
+active), and is triggered asynchronously on `project(open)` for cold projects.
+It skips project-wide work when persistent file inventory or source facts
+already exist. Closure resolution uses indexed exact-name lookup for its local
+fallback; it must not build the project-wide in-memory symbol index. Per-file
+`ResolutionContext`, references, import scope, source path classification, and
+proximity roots are memoized across closure iterations via
+`ClosureResolutionCache`.
 
 ## Store Boundary
 

@@ -83,13 +83,17 @@ impl ToolRouter {
             }
         };
 
-        let resolution = match self.resolve_graph_symbol_with_focus_retry(
-            &input,
-            SymbolResolutionPolicy::Aggregate,
-            None,
-            Some(depth),
-            &[],
-        ) {
+        let (resolution, retry_focus, retry_warnings) = match self
+            .resolve_graph_symbol_with_focus_retry_and_intent(
+                &input,
+                SymbolResolutionPolicy::Aggregate,
+                atlas_engine::QueryIntent::Impact {
+                    symbol_name: qname.to_string(),
+                    depth: Some(depth),
+                    semantic,
+                },
+                &[],
+            ) {
             Ok(r) => r,
             Err(e) => return (e, true),
         };
@@ -116,12 +120,16 @@ impl ToolRouter {
         self.update_investigation(InvestigationFocus::Symbol(sid));
         let lr = AnalysisEnvelope::new("impact", args);
 
-        let intent = Some(atlas_engine::QueryIntent::Impact {
-            symbol_name: qname.to_string(),
-            depth: Some(depth),
-            semantic,
-        });
-        let (focus_result, focus_warnings) = self.prepare_focus_query(intent);
+        let (focus_result, focus_warnings) = if retry_focus.is_some() {
+            (retry_focus, retry_warnings)
+        } else {
+            let intent = Some(atlas_engine::QueryIntent::Impact {
+                symbol_name: qname.to_string(),
+                depth: Some(depth),
+                semantic,
+            });
+            self.prepare_focus_query(intent)
+        };
         if semantic
             && focus_result
                 .as_ref()

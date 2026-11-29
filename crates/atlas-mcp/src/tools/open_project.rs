@@ -56,6 +56,11 @@ impl ToolRouter {
                 let result = serde_json::to_string_pretty(&prepared.result)
                     .unwrap_or_else(|e| e.to_string());
                 self.activate_project(prepared.project_root, prepared.store);
+                // Non-blocking lightweight Tier 0 inventory + preemptible Tier 1 TokenBloom
+                // warm-up on cold projects; returns immediately without blocking `open`.
+                if let Ok(active) = self.project.get() {
+                    active.query_runtime.ensure_focus_started();
+                }
                 (result, false)
             }
             Err(resp) => (

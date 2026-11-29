@@ -94,35 +94,25 @@ impl Store {
             "#,
         )?;
 
-        // Open a pool of dedicated read connections.  query_only = ON ensures
-        // accidental writes through these connections fail at the SQLite
-        // level instead of silently corrupting data.  Multiple connections
-        // let parallel readers (rayon resolution workers) proceed without
-        // serializing behind one mutex.
-        //
-        // The page cache is a per-connection allocation, so the budget is
-        // split across the pool instead of granted to each member — otherwise
-        // read-side memory would scale with core count.  mmap_size is a shared
-        // read-only mapping of the same file, so it stays per-connection.
+        // Configure a lazy pool of dedicated read connections. Connections open
+        // on demand up to `pool_size` so single-threaded workloads open only 1
+        // reader FD while parallel Rayon workers expand smoothly under contention.
+        // The 64 MiB read-side cache budget is split evenly across `pool_size`
+        // (minimum 8 MiB per slot, capping worst-case read cache at 64 MiB).
         let pool_size = crate::store::read_pool_size();
-        let cache_kib = (crate::store::READ_CACHE_BUDGET_KIB / pool_size).max(16 * 1024);
-        let mut read_pool = Vec::with_capacity(pool_size);
-        for _ in 0..pool_size {
-            let rc = Connection::open(db_path)?;
-            rc.execute_batch(&format!(
-                "PRAGMA query_only = ON;
-                 PRAGMA busy_timeout = 10000;
-                 PRAGMA cache_size = -{cache_kib};
-                 PRAGMA temp_store = MEMORY;
-                 PRAGMA mmap_size = 268435456;"
-            ))?;
-            read_pool.push(Mutex::new(rc));
-        }
+        let cache_kib = (crate::store::READ_CACHE_BUDGET_KIB / pool_size).max(8 * 1024);
+        let read_pool = Some(crate::store::LazyReadPool::new(
+            db_path.to_path_buf(),
+            pool_size,
+            cache_kib,
+        ));
 
         Ok(Self {
             reader: StoreReader {
                 conn: Mutex::new(conn),
                 read_pool,
+                inventory_generation: std::sync::atomic::AtomicU64::new(0),
+                inventory_scan_cache: std::sync::RwLock::new(None),
             },
             db_path: db_path.to_path_buf(),
         })
@@ -149,7 +139,9 @@ impl Store {
         Ok(Self {
             reader: StoreReader {
                 conn: Mutex::new(conn),
-                read_pool: Vec::new(),
+                read_pool: None,
+                inventory_generation: std::sync::atomic::AtomicU64::new(0),
+                inventory_scan_cache: std::sync::RwLock::new(None),
             },
             db_path: db_path.to_path_buf(),
         })
@@ -166,7 +158,9 @@ impl Store {
         Ok(Self {
             reader: StoreReader {
                 conn: Mutex::new(conn),
-                read_pool: Vec::new(),
+                read_pool: None,
+                inventory_generation: std::sync::atomic::AtomicU64::new(0),
+                inventory_scan_cache: std::sync::RwLock::new(None),
             },
             db_path: PathBuf::from(":memory:"),
         })

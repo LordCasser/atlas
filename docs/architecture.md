@@ -3,7 +3,7 @@
 本文是 Atlas 的**单一权威架构文档**：只写**当前**设计原则、不变量与实现事实。  
 版本演进、迁移与破坏性变更见 [`CHANGELOG.md`](../CHANGELOG.md)，不在本文复述。
 
-> 当前源码使用 SQLite Schema V5，包含 16 个 Cargo package、14 种默认语言和 15 个 MCP 工具。版本号以 workspace manifests 为准，schema 以 `db::CURRENT_SCHEMA_VERSION` 为准，语言能力以 `LanguageCapabilityProfile` / `atlas doctor` 为准，MCP 工具面以 `make_all_tools()` 为准。
+> 当前源码使用 SQLite Schema V6，包含 16 个 Cargo package、14 种默认语言和 15 个 MCP 工具。版本号以 workspace manifests 为准，schema 以 `db::CURRENT_SCHEMA_VERSION` 为准，语言能力以 `LanguageCapabilityProfile` / `atlas doctor` 为准，MCP 工具面以 `make_all_tools()` 为准。
 
 ## 1. 总体原则
 
@@ -371,14 +371,14 @@ MCP Tool
 
 ### 6.1 Schema
 
-当前 schema 版本为 V5。新库以主 DDL 为准，不保留
+当前 schema 版本为 V6。新库以主 DDL 为准，不保留
 旧 schema 运行时补丁路径。schema contract 改变时直接更新主
 DDL、调用方和文档，并要求重新建库/重索引；不得在 `Store::init_schema`
 中累积旧版本补丁路径。当 `user_version` 与 `CURRENT_SCHEMA_VERSION`
 不一致且数据库非空时，`init_schema` 直接拒绝并提示删除
 `.atlas/atlas.db` 重建；`atlas doctor` 同步给出 `needs_rebuild_hint`。
 
-主要表（28 张实体表 + 1 张 FTS5 索引，共 29 张）：
+主要表（27 张实体表 + 1 张 FTS5 索引，共 28 张）：
 
 | 表 | 用途 |
 |----|------|
@@ -406,8 +406,7 @@ DDL、调用方和文档，并要求重新建库/重索引；不得在 `Store::i
 | `closure_coverage` | Closure 覆盖度分布 |
 | `reference_resolutions` | focus-scoped 引用解析结果 |
 | `symbol_edge_candidates` | 候选图边（resolution 噪声缓冲） |
-| `file_inventory` | 文件发现清单（增量检测用） |
-| `symbol_hints` | 符号搜索提示（language/knowledge hints） |
+| `file_inventory` | 文件发现清单与持久化 256 字节双模式 `TokenBloom`（`token_bloom` / `bloom_mtime` / `bloom_size`），供冷库 L2 剪枝与增量检测 |
 
 约束：
 - SQLite 使用 WAL。
@@ -849,7 +848,7 @@ Job tracking 表结构：参见 `db::schema::SCHEMA_DDL` 中的 `extraction_jobs
 #### 10.1.4 In-flight 一致性
 
 - **去重**: `extraction_jobs` 表确保同一 file+unit+layer 不会并行构建两次。
-- **读写一致性**: 每个 handler 在触发 lazy extraction 后，在自己的写事务中可见刚写的数据；读操作通过 `StoreReader`（独立只读连接）访问。
+- **读写一致性与资源控制**: 每个 handler 在触发 lazy extraction 后，在自己的写事务中可见刚写的数据；读操作通过 `StoreReader` 的按需懒打开读连接池（`LazyReadPool`：初始 0 条只读连接，仅在并发读争用时按需打开至 `read_pool_size()`，单连接缓存预算按总预算 64 MiB 均分）访问，并维护由 `file_inventory` 写入代际号（`AtomicU64`）保护的内存 `InventoryScanCache`，消除全仓 `TokenBloom` 扫描时的重复 SQLite BLOB 反序列化。
 - **Delta graph refresh**: lazy structural 写入后，通过 incremental refresh 或必要时完整 snapshot rebuild，确保图查询能看到新边。
 
 #### 10.1.5 Closure 与 Linux 增强边界
@@ -861,15 +860,9 @@ Job tracking 表结构：参见 `db::schema::SCHEMA_DDL` 中的 `extraction_jobs
   `resolution_symbols` 层先于主文件的 scoped resolution 构建。依赖文件默认不进入
   structural closure；只有 call/type 关系证明它与查询相关时才升级为 structural。
 - `resolution_symbols` 层实现: 轻量提取模式，产出 symbols + imports + scopes（无 references/callsites/dataflow/raw_edges），供跨文件引用解析使用。
-- 每轮有限不动点按“相关 structural facts → dependency resolution symbols → 对当前
-  bounded closure 重新 scoped resolution → call/type expansion”推进。重新解析已有文件
-  是必要步骤，因为新加入的 resolution symbols 可能改变上一轮 unresolved reference。
-- `calls`、`path`、`impact` 的前台阶段只物化精确 seed 所在文件并返回当前可证明的图；
-  请求深度决定可恢复的后台不动点轮数，并受各工具公开上限和文件/时间预算共同约束。
-  这避免大文件邻居扩展占住首个响应，同时不把 seed-only 伪装成完整结果。incoming call graph
-  在目标文件仍冷时允许使用 bounded reference
-  candidate discovery 找到潜在 caller 文件，再以真实抽取和 scoped resolution 验证；
-  candidate 命中本身不是 graph edge。
+- 每轮有限不动点按“相关 structural facts（Rayon 并行抽取 + 单事务批量写入）→ dependency resolution symbols（Rayon 并行 + 单事务 `upsert_resolution_symbols_batch`）→ 对当前 bounded closure 做 Semi-Naive 增量 scoped resolution（`ClosureResolutionCache` 仅重跑新增文件及受新增符号集合影响的未解析引用）→ 批量集合查询 call/type expansion（`get_resolved_targets_for_symbols_in_closure` / `get_callers_for_symbols_in_closure`）”推进。图叠加边通过单条 SQL JOIN（`get_visible_closure_edge_inputs`）读取可见解析结果。
+- **阻塞 vs 预热解耦**：`FocusResult` 严格区分 `pending_closure_ids`（阻塞本次查询终态的工作）与 `warming_closure_ids`（后台推测性扩展）。`SymbolDetail`、`TracePoint`、1-hop `Calls(outgoing)`（前台物化 `ImportNeighborhood { depth: 2 }` 后已闭环）以及前台预算内（8s）完成的单函数 C/C++ `SemanticFunction` 直接返回无阻塞终态，仅在后台异步预热周边邻域；多跳 `calls`/`path`/`impact` 的深度扩展仍留在 `pending_closure_ids`，通过 `Condvar` 事件唤醒（无 500ms/100ms 轮询空等）和 `resume_query` 收敛。incoming call graph 在目标文件仍冷时通过进程内纯 Rust `CandidateScanner`（L0 `symbols_fts` → L1 `file_inventory` 持久化 256 字节双模式 `TokenBloom` 剪枝 → L2 Rayon + `memchr`/`aho-corasick` SIMD 扫描，零外部 `rg`/`git`/`kill` 子进程）定位候选 caller 文件，再以真实抽取和 scoped resolution 验证；candidate 命中本身不是 graph edge。
+- **按需 Dataflow 函数级剪枝**：`ExtractionMode::LazyDataflow` 使用 tree-sitter `QueryCursor::set_byte_range` 将捕获收敛至目标 `LazyWindow.units` 字节区间，CFG 构造仅遍历目标 callable，词法绑定跳过不相交兄弟函数体同时保留顶层与外层作用域绑定，与 `Full` 模式在目标函数上逐节点/逐边等价。
 - Linux 增强：C 的 syscall 宏、EXPORT_SYMBOL、initcall 等在 `extract_file_with_mode`
   成功返回前经共享 `apply_post_extract_hooks` 增强；Index 与 Focus structural ensure 共用同一 hook。
 
@@ -888,7 +881,7 @@ Job tracking 表结构：参见 `db::schema::SCHEMA_DDL` 中的 `extraction_jobs
 - **完成状态**：文件级 `unit_id IS NULL` 且 hash 匹配 `files.content_hash`；unit dataflow cache 用 `unit_id IS NOT NULL`。
 - **进行中**：on-demand structural/dataflow 必须 claim job；已有 active job 返回 pending id。dataflow 用 unit-scoped job key。
 - **MCP 可观测**：`status` 由 fresh layer 推导 catalog tier；Agent 只读 public `analysis`，不读 raw job 字段。
-- **Search**：先 store-backed 查询，再对候选定向 structural ensure；大 scope 不同步全量 structural。
+- **Search**：先 store-backed 查询；冷库非 `@Decorator` 查询在 `InventoryScanCache` 内存快照（整仓或已热缓存）或作用域索引上运行预编译位掩码探针（`CompiledBloomProbe`）+ Rayon SIMD 预筛，命中冷文件数 `<= 32` 时同步并行抽取 `ResolutionSymbols` 并单事务批写入后直接返回 `complete`（无需 `resume_query`）；因超大文件（>4 MiB）被跳过时在 `coverage.reason` 与 `gaps` 中显式报告跳过数量，超过同步阈值或存在不可读文件时返回诚实 `partial` / bounded `FocusSeed::Files` 后台收敛。`search` 命中项同时携带 1-based `symbol_ref`（`SymbolSelector`），可直接透传至 `symbol`/`calls`/`explore`/`lifecycle`/`branch_diff`。
 
 #### 10.1.8 可中断提取
 
@@ -907,14 +900,12 @@ Job tracking 表结构：参见 `db::schema::SCHEMA_DDL` 中的 `extraction_jobs
 
 `query_id` 是 MCP 层概念，不复用 extraction job id。查询快照保存在 MCP session 内存中，创建后 TTL 为 5 分钟；快照保存原 tool 参数及本次 `FocusResult` 的 live `JobTracker`。`resume_query(query_id)` 复用该 focus 状态重放查询，返回完整增强结果而不是 diff。重放不得重复入队仍在运行或已经满足覆盖要求的 closure；上一窗口完成后若同一候选组仍缺事实，只允许运行时按既有 budget 排入一个后续窗口。MCP server 重启后 query snapshot 丢失。
 
-同一 hot region 的后台工作按覆盖深度复用：进行中的 closure 复用原 job id；已完成且覆盖深度满足请求时不得重新入队；只有更深请求才创建一个新的扩展 closure。文件依赖查询只返回当前持久化事实并异步预热候选 importer/dependency，禁止在 MCP 请求内同步等待 structural closure。
+同一 hot region 的后台工作按覆盖深度与方向维度（`RegionCoverage`：`OUTGOING | INCOMING | TYPE | DATAFLOW`）复用，且严格分离 `core_files` 与不相交 `boundary_files`：进行中的 closure 复用原 job id；后台 closure 完成后经 `FocusScheduler` → `HotRegionTracker` 回流合并覆盖文件、已达深度与 `RegionCoverage` 位图，已完成且覆盖深度满足请求时不再重复入队；只有更深或新增维度请求才创建扩展 closure。文件依赖查询只返回当前持久化事实并通过 `FocusSeed::Files` 分批异步预热（每批上限 16 文件，不扩散同目录 100 文件），禁止在 MCP 请求内同步等待 structural closure。
 
 语义图查询重放前必须把快照中的前台 `built_files` 和 `JobTracker` 记录的后台
-materialized files 一并加入增量 graph refresh queue。后台 focus 可能在初始响应后替换
-同一文件的最终 facts；仅比较计数/秒级时间戳的 index signature 不能可靠发现这种等量
-替换。SQLite 中已有而 `GraphSnapshot` 尚不可见，不算 refinement 完成。
+materialized files 一并加入增量 graph refresh queue。`GraphState::refresh_graph_for_files` 通过 `Store::find_files_by_ids` 精确读取变更文件，并在无并发读快照引用时借助 `Arc::make_mut` 零拷贝原地更新 `GraphSnapshot`（有并发读者时自动写时复制）。Focus 模式的 1-hop `calls(outgoing|incoming)` 走 Store 索引直查快路径，跳过整图快照初始化。SQLite 中已有而 `GraphSnapshot` 尚不可见，不算 refinement 完成。
 
-`Investigation` 是 MCP session 级隐式调查上下文，不提供用户可见的 create/close API。分析类工具会根据 symbol、position 或 field focus 更新 active investigation，并把相关文件/符号和期望能力传给 lazy 调度器。TTL 同样为 5 分钟。
+`Investigation` 是 MCP session 级隐式调查上下文，不提供用户可见的 create/close API。分析类工具会根据 symbol、position 或 field focus 更新 active investigation，并将去重有界的文件集合通过 `QueryRuntime::warm_investigation_files` 送入低优先级可抢占的 `Recent` 后台预热通道（前台查询经 `ProjectWriteCoordinator::enter_foreground_owned` 协作抢占写锁）。TTL 同样为 5 分钟。
 
 #### 10.1.10 统一对外分析认知界面
 
@@ -1044,10 +1035,10 @@ handler 的临时 body 丢弃，只发布上述票据。后台 closure/dataflow 
 - 查询可见性由 Store 统一：canonical `references.resolved_*` 优先；canonical target 为空时读取该 reference 最新的 visible closure resolution。usages/call evidence 等消费者不得直接假设只有其中一张表。
 - 内部质量用 `AnswerQuality`；不进 public MCP contract。
 - Closure expansion：策略顺序去重；import/include 可见性查询先依赖后 call graph；超预算按容量截断并 `budget_exhausted` gap，不得整批拒绝成 seed-only。
-- 仅 `FocusResult.pending_closure_ids` 中可追踪的后台 closure 可排入；前台已建文件不得再隐藏 Recent prewarm。
+- `FocusResult.pending_closure_ids` 仅包含阻塞本次查询终态的可追踪后台 closure；前台已完成查询的推测性后台扩展单独进入 `warming_closure_ids`，不影响本次查询终态与 `retry_after_ms`，前台已建文件不得再隐藏重复 prewarm。
 - `closure_coverage` / `reference_resolutions` / `symbol_edge_candidates` 为临时 control-plane facts；新 session 清表；同 session 成功物化后只保留最近 16 个 committed closure。
-- 已有 inventory 或源码事实时 bootstrap 只标 ready，不全仓后台扫；resolver fallback 用 `symbols.name`，不建 project-wide `GlobalSymbolIndex`。
-- `JobTracker` 记录 closure 终态与耗时；失败必退出 pending 并映射 `background_refinement_failed` gap。经 `FocusResult.job_tracker` 交给 MCP 判 retry/终态。
+- `BootstrapManager` 在 `project(open)` 时异步启动两阶段纯 Rust 引导：Tier 0 使用可取消 `ignore` 并行遍历分批填充 `file_inventory`，Tier 1 低优先级 Rayon 后台回填 `token_bloom`（遇到前台查询立即让路）；已有 inventory 或源码事实时只补缺失 bloom，不做全仓 structural/manifest 扫描；resolver fallback 用 `symbols.name`，不建 project-wide `GlobalSymbolIndex`。
+- `FocusScheduler` 与 `JobTracker` 使用 `Condvar` 事件通知（关闭时同步触发 `LazyBudget.shutdown_cancel` 立即中断），消除固定轮询等待。`JobTracker` 记录 closure 终态、完成覆盖区域与耗时；失败必退出 pending 并映射 `background_refinement_failed` gap。经 `FocusResult.job_tracker` 交给 MCP 判 retry/终态。
 - `tasks(query_id)` 必须观察同一 JobTracker/raw extraction 终态：任一必需工作失败时返回 `status=failed`、`pending_jobs=0` 和原因，不得把 `pending==0` 误报为 ready，也不得附 retry timer。
 - Explore 的 file context 只表达当前文件的 lexical imports，不把 incoming dependents 混入 imports；exports 从现有 `SymbolDef.exported`、本地 export facts 与 `export ... from` facts 聚合，不得用“未实现”的空数组冒充确定为空。
 - `EnsureStructuralResult` 只把实际 built/cached 文件计入 closure。抽取失败记录
@@ -1524,17 +1515,20 @@ frontend/grammar 可用性和 capability profile。承载语言 feature 的 work
   include directories like `arch/<arch>/include/` or `include/generated/`.
   See MCP README for usage.
 
-- **冷项目首查成本**：`project(action="open")` 只激活项目，不扫描全树。首次 scoped search/trace 由 Focus bootstrap 建立 file inventory / symbol hints 并做有限闭包提取，因此可能先返回非终态响应；客户端按 `query_id` 和 `analysis.retry_after_ms` 调用 `resume_query`。若需要稳定的项目级完整缓存，应在 MCP 外运行 `atlas index`。
+- **冷项目首查成本**：`project(action="open")` 立即激活项目并在后台以非阻塞方式启动 Tier 0 文件清单（`ignore`）与 Tier 1 `TokenBloom` 回填，不在打开阶段阻塞全仓解析。首次冷库 `search`（候选 `<= 32`）、`symbol(detail)`、1-hop `calls(outgoing)`、`trace(point)` 与单函数 C/C++ `lifecycle`/`branch_diff`（8s 前台预算内）均优先单次返回终态；只有大扇出搜索、多跳图扩展或超出前台预算的复杂闭包才会返回非终态票据并按 `query_id` / `analysis.retry_after_ms` 经 `resume_query` 收敛。若需要稳定的项目级完整缓存，应在 MCP 外运行 `atlas index`。
 
 ### Graph
 
 - **Graph refresh after lazy extraction**: Production code uses
-  `replace_files_in_place` (via `refresh_graph_for_files`) —
+  `replace_files_in_place` (via `refresh_graph_for_files`) backed by
+  `Store::find_files_by_ids` and zero-copy `Arc::make_mut` CoW mutation
+  when no concurrent reader holds the previous `Arc<GraphSnapshot>` —
   old nodes/edges for changed files are removed, then fresh data
-  is loaded from the store and merged.  For large change sets
+  is loaded from the store and merged. For large change sets
   (> 500 files), falls back to full `GraphEngine::from_store()`
-  rebuild.  `merge_delta_in_place` is an append-only helper
-  used internally by `replace_files_in_place` for the merge step.
+  rebuild. Focus-mode 1-hop `calls(outgoing|incoming)` queries use a
+  Store-indexed fast path to avoid full snapshot initialization on cold
+  repositories.
 
 ### Linux 增强（post-extract hook）
 

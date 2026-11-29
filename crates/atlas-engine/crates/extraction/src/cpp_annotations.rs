@@ -243,10 +243,10 @@ pub(crate) fn collect_node(node: Node<'_>, source: &str, facts: &mut CppFileType
         "init_declarator" if recovered_empty_function_declarator(node, source) => {
             collect_suffixes(node, source, facts, CppAnnotationPosition::CallableSuffix);
         }
-        "identifier" | "field_identifier" | "type_identifier" | "namespace_identifier" => {
-            if data_declarator_context(node) {
-                collect_suffixes(node, source, facts, CppAnnotationPosition::DataSuffix);
-            }
+        "identifier" | "field_identifier" | "type_identifier" | "namespace_identifier"
+            if data_declarator_context(node) =>
+        {
+            collect_suffixes(node, source, facts, CppAnnotationPosition::DataSuffix);
         }
         _ => {}
     }
@@ -800,7 +800,9 @@ fn simple_capability_arguments(tokens: &[&str]) -> bool {
             identifier(first)
                 && rest.len() % 2 == 0
                 && rest
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .all(|part| matches!(part[0], "::" | "->" | ".") && identifier(part[1]))
         })
 }

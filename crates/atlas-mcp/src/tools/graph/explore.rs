@@ -297,7 +297,7 @@ impl ToolRouter {
                 Some(atlas_engine::QueryIntent::Explore {
                     symbol_name: qname.to_string(),
                     file_id: Some(seed_sym.file_id),
-                    symbol_id: None,
+                    symbol_id: Some(seed_sym.id),
                 }),
                 include_roots,
             )
@@ -358,7 +358,11 @@ impl ToolRouter {
             include_recommendations,
         };
 
-        let tier_str = "unknown".to_string();
+        let tier_str = self
+            .project()
+            .store
+            .read_catalog_tier()
+            .unwrap_or_else(|_| "unknown".to_string());
 
         let mut dossier = match atlas_engine::dossier::builder::ExploreDossierBuilder::build(
             &sym,

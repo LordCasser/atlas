@@ -323,10 +323,10 @@ pub(crate) fn refine(source: &str, original: Tree, canceled: &dyn Fn() -> bool) 
         if canceled() {
             return None;
         }
-        if matches!(node.kind(), "preproc_def" | "preproc_function_def") {
-            if let Some(name) = node.child_by_field_name("name") {
-                names.macros.insert(text(name, source).to_owned());
-            }
+        if matches!(node.kind(), "preproc_def" | "preproc_function_def")
+            && let Some(name) = node.child_by_field_name("name")
+        {
+            names.macros.insert(text(name, source).to_owned());
         }
         if node.kind() == "declaration" {
             declarations.push(node);

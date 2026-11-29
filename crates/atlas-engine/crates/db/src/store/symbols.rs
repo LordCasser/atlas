@@ -57,6 +57,28 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Lightweight query returning `(range_start_line, range_end_line)` only
+    /// for type-definition symbols in `file_id` whose span is single-line or
+    /// inverted (`start_line >= end_line`). Avoids deserializing every symbol
+    /// in the file during `has_structural_layer` freshness checks.
+    pub fn find_single_line_or_inverted_type_symbol_lines(
+        &self,
+        file_id: &FileId,
+    ) -> anyhow::Result<Vec<(u32, u32)>> {
+        let conn = self.lock_read();
+        let mut stmt = conn.prepare(
+            "SELECT range_start_line, range_end_line
+             FROM symbols
+             WHERE file_id = ?1
+               AND kind IN ('class', 'struct', 'interface', 'trait', 'enum')
+               AND range_start_line >= range_end_line",
+        )?;
+        let rows = stmt.query_map(params![file_id], |row| {
+            Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Find symbols across multiple files in a single query.
     ///
     /// Used by delta graph refresh to load only the symbols for files

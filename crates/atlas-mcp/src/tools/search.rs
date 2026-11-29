@@ -41,6 +41,7 @@ struct SearchHit {
     file: String,
     line: u32,
     layer: String,
+    symbol_ref: crate::tools::symbol_selector::SymbolSelector,
 }
 
 struct ReconciledSearch {
@@ -232,7 +233,7 @@ impl ToolRouter {
             .with_root_warnings(root_warnings)
             .with_lazy_warnings(engine_resp.warnings)
             .with_is_error(false);
-        if search_is_partial {
+        if let SearchCoverage::Partial { ref reason } = engine_resp.coverage {
             let search_has_hits = !hits.is_empty();
             lr = lr
                 .with_analysis_scope("local".into())
@@ -250,8 +251,7 @@ impl ToolRouter {
                 .with_gap_records(vec![GapRecord {
                     scope: scope.to_string(),
                     reason: "closure_boundary".into(),
-                    detail: "Search covered the current scoped facts, but structural coverage is incomplete for part of the scope."
-                        .into(),
+                    detail: reason.clone(),
                 }]);
             if background_search_pending {
                 lr = lr.with_analysis_retry_after_ms(retry_after_ms);
@@ -448,8 +448,9 @@ impl ToolRouter {
                         if sel.file_path.as_deref().is_some_and(|p| !p.trim().is_empty())
                 );
                 let mut selector_file_id = self.resolve_selector_file_id(&symbol_input);
-                if selector_file_id.is_none() && has_file_hint {
-                    let _ = self.prepare_focus_query_with_roots(
+                let (focus_result, focus_warnings) = if selector_file_id.is_none() && has_file_hint
+                {
+                    let first = self.prepare_focus_query_with_roots(
                         Some(atlas_engine::QueryIntent::SymbolDetail {
                             symbol_name: qname.to_string(),
                             file_id: None,
@@ -458,15 +459,34 @@ impl ToolRouter {
                         include_roots.clone(),
                     );
                     selector_file_id = self.resolve_selector_file_id(&symbol_input);
-                }
-                let (focus_result, focus_warnings) = self.prepare_focus_query_with_roots(
-                    Some(atlas_engine::QueryIntent::SymbolDetail {
-                        symbol_name: qname.to_string(),
-                        file_id: selector_file_id,
-                        symbol_id: None,
-                    }),
-                    include_roots.clone(),
-                );
+                    let already_built_selector = selector_file_id.is_none_or(|fid| {
+                        first
+                            .0
+                            .as_ref()
+                            .is_some_and(|res| res.built_files.contains(&fid))
+                    });
+                    if already_built_selector {
+                        first
+                    } else {
+                        self.prepare_focus_query_with_roots(
+                            Some(atlas_engine::QueryIntent::SymbolDetail {
+                                symbol_name: qname.to_string(),
+                                file_id: selector_file_id,
+                                symbol_id: None,
+                            }),
+                            include_roots.clone(),
+                        )
+                    }
+                } else {
+                    self.prepare_focus_query_with_roots(
+                        Some(atlas_engine::QueryIntent::SymbolDetail {
+                            symbol_name: qname.to_string(),
+                            file_id: selector_file_id,
+                            symbol_id: None,
+                        }),
+                        include_roots.clone(),
+                    )
+                };
                 if let Some(ref result) = focus_result {
                     lr = crate::tools::apply_focus_result_to_lr(lr, result);
                 }
@@ -542,16 +562,31 @@ impl ToolRouter {
     /// JSON-serializable [`SearchHit`].
     fn search_result_to_hit(result: &SearchResult) -> SearchHit {
         let sym = &result.symbol;
+        let file = result.file_path.clone().unwrap_or_default();
+        let kind = sym.kind.as_str().to_string();
+        let language = sym.language.as_str().to_string();
+        let symbol_ref = crate::tools::symbol_selector::SymbolSelector {
+            qualified_name: sym.qualified_name.clone(),
+            file_path: if file.is_empty() {
+                None
+            } else {
+                Some(file.clone())
+            },
+            line: Some(sym.range.start_line.saturating_add(1)),
+            kind: Some(kind.clone()),
+            language: Some(language.clone()),
+        };
         SearchHit {
             name: sym.name.clone(),
             qualified_name: sym.qualified_name.clone(),
-            kind: sym.kind.as_str().to_string(),
-            language: sym.language.as_str().to_string(),
+            kind,
+            language,
             signature: sym.signature.clone(),
             score: result.score.name_score,
-            file: result.file_path.clone().unwrap_or_default(),
+            file,
             line: sym.range.start_line,
             layer: sym.layer.clone(),
+            symbol_ref,
         }
     }
 
@@ -601,8 +636,10 @@ impl ToolRouter {
     /// Handle `symbol` tool - dispatch by `view` to sub-handlers.
     /// Remaps `symbol` -> `qualified_name` (detail) or passes through as `symbol` (context/usages).
     pub(crate) fn handle_symbol(&self, ctx: &ToolCallContext, args: &Value) -> (String, bool) {
-        // Position-based lookup: file_path + line as alternative to 'symbol'
-        let file_path = get_str(args, "file_path");
+        // Position-based lookup: file_path (or alias 'file') + line as alternative to 'symbol'
+        let file_path = get_str_opt(args, "file_path")
+            .or_else(|| get_str_opt(args, "file"))
+            .unwrap_or("");
         let line_opt = args.get("line").and_then(|v| v.as_u64()).map(|v| v as u32);
         if let Some(line) = line_opt.filter(|_| !file_path.is_empty()) {
             return self.handle_symbol_by_position(ctx, file_path, line, args);
@@ -693,11 +730,11 @@ impl ToolRouter {
         line: u32,
         args: &serde_json::Value,
     ) -> (String, bool) {
-        let column = args
+        let explicit_column = args
             .get("column")
             .and_then(|v| v.as_u64())
-            .map(|v| v as u32)
-            .unwrap_or(1);
+            .map(|v| v as u32);
+        let column = explicit_column.unwrap_or(1);
 
         // Normalize and resolve file_path to FileId
         let normalized = match normalize_project_relative_path(file_path) {
@@ -716,32 +753,33 @@ impl ToolRouter {
                 );
             }
         };
-        let file_id = FileId::generate(&normalized);
-        if self
-            .project()
-            .store
-            .get_file(&file_id)
-            .ok()
-            .flatten()
-            .is_none()
-        {
-            return (
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "ok": false,
-                    "error": format!(
-                        "File not found in project: '{}'. Use the 'files' action on the 'project' tool to list indexed files.",
-                        file_path
-                    ),
-                }))
-                .unwrap_or_default(),
-                true,
-            );
-        }
+        let file_id = match self.resolve_or_register_project_file_id(&normalized) {
+            Some(fid) => fid,
+            None => {
+                return (
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": false,
+                        "error": format!(
+                            "File not found in project: '{}'. Use the 'files' action on the 'project' tool to list indexed files.",
+                            file_path
+                        ),
+                    }))
+                    .unwrap_or_default(),
+                    true,
+                );
+            }
+        };
 
-        // Ensure structural layer is available for this file
+        // Ensure structural layer is materialized for this cold or warm file.
         let (include_roots, root_warnings) = self.include_roots_from_args(args);
-        let (_focus_result, focus_warnings) =
-            self.prepare_focus_query_with_roots(None, include_roots);
+        let (_focus_result, focus_warnings) = self.prepare_focus_query_with_roots(
+            Some(atlas_engine::QueryIntent::TracePoint {
+                file_id,
+                line,
+                column,
+            }),
+            include_roots,
+        );
         let mut warnings: Vec<String> = root_warnings;
         warnings.extend(focus_warnings);
 
@@ -760,16 +798,26 @@ impl ToolRouter {
 
         // Filter: symbol range must contain the position AND be a definition kind.
         // TextRange uses 0-based lines/columns; user input is 1-based.
+        // When `column` is omitted, match any symbol spanning `target_line`
+        // (avoids rejecting indented declarations when column defaults to 1).
         let target_line = line.saturating_sub(1);
-        let target_col = column;
         let mut candidates: Vec<&atlas_engine::SymbolDef> = symbols
             .iter()
             .filter(|s| {
-                is_definition_kind(&s.kind)
-                    && s.range.start_line <= target_line
-                    && target_line <= s.range.end_line
-                    && s.range.start_column <= target_col
-                    && target_col <= s.range.end_column
+                if !is_definition_kind(&s.kind)
+                    || target_line < s.range.start_line
+                    || target_line > s.range.end_line
+                {
+                    return false;
+                }
+                match explicit_column {
+                    None => true,
+                    Some(col) => {
+                        let target_col = col.saturating_sub(1);
+                        (target_line > s.range.start_line || target_col >= s.range.start_column)
+                            && (target_line < s.range.end_line || target_col <= s.range.end_column)
+                    }
+                }
             })
             .collect();
 
@@ -787,10 +835,17 @@ impl ToolRouter {
 
         // Pick innermost (smallest range): sort by (line_span, column_span)
         candidates.sort_by_key(|s| {
-            (s.range.end_line - s.range.start_line) * 1_000_000
-                + (s.range.end_column - s.range.start_column)
+            (s.range.end_line.saturating_sub(s.range.start_line)) * 1_000_000
+                + s.range.end_column.saturating_sub(s.range.start_column)
         });
         let symbol = candidates[0];
+        let resolved_selector = serde_json::json!({
+            "qualified_name": symbol.qualified_name,
+            "file_path": normalized,
+            "line": symbol.range.start_line.saturating_add(1),
+            "kind": symbol.kind.as_str(),
+            "language": symbol.language.as_str(),
+        });
 
         // Dispatch to the appropriate sub-handler based on view.
         let view = args.get("view").and_then(|v| v.as_str()).unwrap_or("");
@@ -798,10 +853,7 @@ impl ToolRouter {
         match view {
             "detail" | "" => {
                 let mut mapped = serde_json::Map::new();
-                mapped.insert(
-                    "qualified_name".into(),
-                    serde_json::Value::String(symbol.qualified_name.clone()),
-                );
+                mapped.insert("symbol".into(), resolved_selector);
                 if let Some(v) = args.get("includeCode") {
                     mapped.insert("includeCode".into(), v.clone());
                 }
@@ -824,10 +876,7 @@ impl ToolRouter {
             }
             "context" => {
                 let mut mapped = serde_json::Map::new();
-                mapped.insert(
-                    "symbol".into(),
-                    serde_json::Value::String(symbol.qualified_name.clone()),
-                );
+                mapped.insert("symbol".into(), resolved_selector);
                 if let Some(v) = args.get("includeCode") {
                     mapped.insert("includeCode".into(), v.clone());
                 }
@@ -841,10 +890,7 @@ impl ToolRouter {
             }
             "usages" => {
                 let mut mapped = serde_json::Map::new();
-                mapped.insert(
-                    "symbol".into(),
-                    serde_json::Value::String(symbol.qualified_name.clone()),
-                );
+                mapped.insert("symbol".into(), resolved_selector);
                 if let Some(v) = args.get("limit") {
                     mapped.insert("limit".into(), v.clone());
                 }
@@ -889,7 +935,8 @@ mod tests {
             project.store.clone(),
             project.materialize.structural().clone(),
             Some(project.root.clone()),
-        );
+        )
+        .with_cold_sync_candidate_cap(2);
         let request = ScopedSearchRequest {
             query: "Widget".into(),
             scope: Some("src".into()),
@@ -963,7 +1010,8 @@ mod tests {
             project.store.clone(),
             project.materialize.structural().clone(),
             Some(project.root.clone()),
-        );
+        )
+        .with_cold_sync_candidate_cap(2);
         let request = ScopedSearchRequest {
             query: "Widget".into(),
             scope: Some("src".into()),
@@ -1008,19 +1056,24 @@ mod tests {
             "failed structural work must not be promoted to complete: {:?}",
             retryable.response
         );
-        assert_eq!(retryable.pending_work, 1, "{:?}", retryable.response);
-        assert!(retryable.retry_after_ms > 0, "{:?}", retryable.response);
-        let retry_focus = retryable
-            .background_focus
-            .as_ref()
-            .expect("the normalized no-progress group must stay tracked");
-        for _ in 0..100 {
-            if retry_focus.pending_work_count_and_eta_ms().0 == 0 {
-                break;
+        // With event-driven Condvar wakeup, the normalized group job may finish
+        // immediately before observation (`pending_work == 0`, already terminal)
+        // or still be in flight (`pending_work == 1`, converges on next pass).
+        if retryable.pending_work > 0 {
+            assert_eq!(retryable.pending_work, 1, "{:?}", retryable.response);
+            assert!(retryable.retry_after_ms > 0, "{:?}", retryable.response);
+            let retry_focus = retryable
+                .background_focus
+                .as_ref()
+                .expect("the normalized no-progress group must stay tracked");
+            for _ in 0..100 {
+                if retry_focus.pending_work_count_and_eta_ms().0 == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert_eq!(retry_focus.pending_work_count_and_eta_ms().0, 0);
         }
-        assert_eq!(retry_focus.pending_work_count_and_eta_ms().0, 0);
 
         let next_pass = service.execute(request.clone()).unwrap();
         let terminal = router
@@ -1060,7 +1113,8 @@ mod tests {
             project.store.clone(),
             project.materialize.structural().clone(),
             Some(project.root.clone()),
-        );
+        )
+        .with_cold_sync_candidate_cap(2);
         let request = ScopedSearchRequest {
             query: "Widget".into(),
             scope: Some("src".into()),
@@ -1093,13 +1147,45 @@ mod tests {
     }
 
     #[test]
+    fn cold_search_under_sync_cap_returns_complete_without_ticket() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for idx in 0..40 {
+            let body = if idx < 6 {
+                "export function Widget() {}\nWidget();\n"
+            } else {
+                "export function UnrelatedHelper() {}\n"
+            };
+            std::fs::write(src.join(format!("mod_{idx:02}.ts")), body).unwrap();
+        }
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.init_schema().unwrap();
+        let router = ToolRouter::new_empty(store, root.path().to_path_buf());
+
+        let (body, is_error) = router.handle_search(
+            &ToolCallContext::empty(),
+            &serde_json::json!({"query": "Widget", "scope": "src", "limit": 20}),
+        );
+        assert!(!is_error, "{body}");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["coverage"]["state"], "complete", "{value}");
+        assert_eq!(value["total"], 6, "{value}");
+        assert!(value["analysis"].get("retry_after_ms").is_none(), "{value}");
+        assert!(value.get("gaps").is_none(), "{value}");
+    }
+
+    #[test]
     fn cold_search_tracks_deferred_focus_and_converges() {
         let root = tempfile::tempdir().unwrap();
         let src = root.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
-        for idx in 0..3 {
+        // Exceed COLD_SEARCH_SYNC_CANDIDATE_CAP (32) so 2 files are deferred
+        // into a bounded file-only background batch.
+        for idx in 0..34 {
             std::fs::write(
-                src.join(format!("widget{idx}.ts")),
+                src.join(format!("widget{idx:02}.ts")),
                 "export function Widget() {}\nWidget();\n",
             )
             .unwrap();
@@ -1111,7 +1197,7 @@ mod tests {
 
         let (body, is_error) = router.handle_search(
             &ToolCallContext::empty(),
-            &serde_json::json!({"query": "Widget", "scope": "src", "limit": 10}),
+            &serde_json::json!({"query": "Widget", "scope": "src", "limit": 50}),
         );
 
         assert!(!is_error, "{body}");
@@ -1141,7 +1227,7 @@ mod tests {
         assert_eq!(
             focus.pending_closure_ids.len(),
             1,
-            "all deferred candidates are in the same directory"
+            "deferred candidates <= 16 should be grouped into one bounded batch job"
         );
 
         let mut resumed = value;
@@ -1160,8 +1246,12 @@ mod tests {
             "search retry must converge: {resumed}"
         );
         assert_eq!(resumed["coverage"]["state"], "complete", "{resumed}");
-        assert_eq!(resumed["total"], 3, "{resumed}");
-        assert_eq!(resumed["results"].as_array().unwrap().len(), 3, "{resumed}");
+        assert_eq!(resumed["total"], 34, "{resumed}");
+        assert_eq!(
+            resumed["results"].as_array().unwrap().len(),
+            34,
+            "{resumed}"
+        );
         assert!(resumed.get("gaps").is_none(), "{resumed}");
         assert!(
             resumed["warnings"]
@@ -1180,9 +1270,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let src = root.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
-        for idx in 0..6 {
+        // 36 matching files -> 32 sync + 4 deferred materialized in 1 bounded batch job
+        for idx in 0..36 {
             std::fs::write(
-                src.join(format!("widget{idx}.ts")),
+                src.join(format!("widget{idx:02}.ts")),
                 "export function Widget() {}\nWidget();\n",
             )
             .unwrap();
@@ -1194,7 +1285,7 @@ mod tests {
 
         let (body, is_error) = router.handle_search(
             &ToolCallContext::empty(),
-            &serde_json::json!({"query": "Widget", "scope": "src", "limit": 10}),
+            &serde_json::json!({"query": "Widget", "scope": "src", "limit": 50}),
         );
         assert!(!is_error, "{body}");
         let value: Value = serde_json::from_str(&body).unwrap();
@@ -1211,8 +1302,8 @@ mod tests {
         let focus = snapshot.focus_result.expect("tracked search focus result");
         assert_eq!(
             focus.pending_closure_ids.len(),
-            4,
-            "each deferred inventory-only file must be a materialization seed"
+            1,
+            "the 4 deferred inventory-only files should run in one bounded batch job without SameDirectory fanout"
         );
 
         let mut task_state = Value::Null;
@@ -1237,7 +1328,7 @@ mod tests {
             "ready must resume to a terminal response: {resumed}"
         );
         assert_eq!(resumed["coverage"]["state"], "complete", "{resumed}");
-        assert_eq!(resumed["total"], 6, "{resumed}");
+        assert_eq!(resumed["total"], 36, "{resumed}");
         assert!(resumed.get("gaps").is_none(), "{resumed}");
         assert!(
             resumed["warnings"]

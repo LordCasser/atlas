@@ -47,13 +47,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use db::{DiscoveredFile, Store};
-use filesync::discovery::{DiscoveryConfig, discover_files_bounded};
+use filesync::discovery::{DiscoveryConfig, discover_files_with_metadata_bounded};
 use search::query_parser::parse_query;
 use search::scoring::{ScoreWeights, language_preference_bonus};
 use types::structs::AnswerQuality;
 use types::{FactCoverage, Language, ReferenceKind, SymbolDef, SymbolKind};
 
 use crate::LazyStructuralService;
+use crate::focus::candidate_scanner::{CandidateScanMode, CandidateScanRequest, scan_candidates};
+
+/// Default synchronous candidate extraction cap for cold scoped search.
+///
+/// When an exhaustive in-process `TokenBloom` + SIMD pre-filter over a complete
+/// scope inventory finds `<= COLD_SEARCH_SYNC_CANDIDATE_CAP` matching cold
+/// files, all of them are symbol-extracted in parallel (Rayon + single-tx DB
+/// write) so the query returns `SearchCoverage::Full` on the first call.
+pub const COLD_SEARCH_SYNC_CANDIDATE_CAP: usize = 32;
 
 // ── Public request / response types ─────────────────────────────────────────
 
@@ -145,6 +154,7 @@ pub struct ScopedSearchService {
     store: Arc<Store>,
     structural: LazyStructuralService,
     project_root: Option<PathBuf>,
+    cold_sync_candidate_cap: usize,
 }
 
 impl ScopedSearchService {
@@ -154,6 +164,7 @@ impl ScopedSearchService {
             store,
             structural,
             project_root: None,
+            cold_sync_candidate_cap: COLD_SEARCH_SYNC_CANDIDATE_CAP,
         }
     }
 
@@ -167,7 +178,15 @@ impl ScopedSearchService {
             store,
             structural,
             project_root,
+            cold_sync_candidate_cap: COLD_SEARCH_SYNC_CANDIDATE_CAP,
         }
+    }
+
+    /// Override the synchronous cold candidate extraction cap (primarily for
+    /// tests exercising bounded deferral and background convergence).
+    pub fn with_cold_sync_candidate_cap(mut self, cap: usize) -> Self {
+        self.cold_sync_candidate_cap = cap;
+        self
     }
 
     /// Execute a scoped search.
@@ -235,10 +254,6 @@ impl ScopedSearchService {
         if inventory_scope_count > scope_file_count {
             scope_file_count = inventory_scope_count;
             inventory_backed = true;
-            warnings.push(
-                "Using focus file inventory for files not yet present in indexed file facts"
-                    .to_string(),
-            );
         }
 
         // No files at all — bail early.
@@ -299,7 +314,7 @@ impl ScopedSearchService {
         let candidate_multiplier = 4;
         let candidate_limit = (req.limit.saturating_mul(candidate_multiplier)).clamp(50, 1000);
 
-        let run_search = || {
+        let run_search = |allow_like_override: bool| {
             if let Some(name) = decorator_name {
                 search_decorated_symbols(
                     &self.store,
@@ -316,26 +331,173 @@ impl ScopedSearchService {
                     candidate_limit,
                     kind_filter,
                     language,
-                    scope_file_count,
+                    if allow_like_override {
+                        1
+                    } else {
+                        scope_file_count
+                    },
                 )
             }
         };
 
-        let mut symbols = run_search()?;
+        let mut symbols = run_search(false)?;
 
         let mut triggered_lazy = false;
         let mut lazy_covered_scope = false;
         let mut lazy_truncated_for_latency = false;
         let mut deferred_file_ids = Vec::new();
 
-        // 5. Trigger lazy structural if manifest returned nothing and policy
-        //    says we should try. For inventory-backed projects there is no
-        //    manifest index yet, so use the query text to locate a bounded
-        //    candidate set instead of expanding an arbitrary prefix of a large
-        //    scope.
+        // 5. Cold / incomplete-scope materialization.
+        //
+        // Fast path (non-`@Decorator`, non-empty `term`, non-Manifest, disk root
+        // with inventory): run zero-false-negative in-process `TokenBloom` +
+        // Rayon SIMD substring scan over the complete scope inventory.
+        // - If matched candidates needing extraction <= `cold_sync_candidate_cap`
+        //   and discovery + scan were exhaustive, extract all matched files in
+        //   parallel (ResolutionSymbols, single-tx DB write) and prove
+        //   `SearchCoverage::Full` on the first call.
+        // - Otherwise, extract up to the sync cap and defer only the remaining
+        //   matching/unreadable candidate `FileId`s to bounded background warming.
         const COLD_SEARCH_MAX_SYNC_LAZY_FILES: usize = 2;
+        const COLD_SEARCH_SCAN_MAX_CANDIDATES: usize = 256;
+        const COLD_SEARCH_SCAN_TIMEOUT_MS: u64 = 2_500;
+
+        let can_use_exhaustive_cold_fast_path = !scope_has_structural_coverage
+            && decorator_name.is_none()
+            && !term.is_empty()
+            && !matches!(req.analysis, SearchAnalysis::Manifest)
+            && self.project_root.is_some()
+            && inventory_scope_count > 0;
+
+        let mut oversized_only_gap: Option<usize> = None;
         let decorator_needs_refinement = decorator_name.is_some() && !scope_has_structural_coverage;
-        if (symbols.is_empty()
+        if can_use_exhaustive_cold_fast_path {
+            let root = self.project_root.as_deref().expect("checked is_some");
+            let scan_limit = COLD_SEARCH_SCAN_MAX_CANDIDATES.max(self.cold_sync_candidate_cap);
+            let scan = scan_candidates(
+                &self.store,
+                root,
+                &CandidateScanRequest {
+                    query: &term,
+                    scope: if normalized_scope.is_empty() {
+                        None
+                    } else {
+                        Some(normalized_scope.as_str())
+                    },
+                    language: language.map(|lang| lang.as_str()),
+                    preferred_path: None,
+                    mode: CandidateScanMode::ExhaustiveSubstring,
+                    max_candidates: scan_limit,
+                    timeout: Duration::from_millis(COLD_SEARCH_SCAN_TIMEOUT_MS),
+                    cancel: None,
+                    seed_inventory_if_empty: false,
+                },
+            )?;
+
+            let mut to_extract = Vec::new();
+            let mut already_materialized = 0usize;
+            for hit in &scan.hits {
+                if self
+                    .structural
+                    .has_resolution_symbols_layer(&hit.file_id)
+                    .unwrap_or(false)
+                {
+                    already_materialized += 1;
+                } else {
+                    to_extract.push(hit.file_id);
+                }
+            }
+
+            let over_sync_cap = to_extract.len() > self.cold_sync_candidate_cap;
+            let sync_batch: Vec<types::ids::FileId> = if over_sync_cap {
+                deferred_file_ids.extend(
+                    to_extract
+                        .iter()
+                        .skip(self.cold_sync_candidate_cap)
+                        .copied(),
+                );
+                lazy_truncated_for_latency = true;
+                to_extract
+                    .iter()
+                    .take(self.cold_sync_candidate_cap)
+                    .copied()
+                    .collect()
+            } else {
+                to_extract
+            };
+
+            let mut extraction_failed_ids = Vec::new();
+            let mut extraction_budget_exceeded = false;
+            if !sync_batch.is_empty() {
+                let ensured = self
+                    .structural
+                    .ensure_resolution_symbols_for_file_ids_in_closure(&sync_batch)?;
+                triggered_lazy = ensured.files_built > 0 || ensured.files_cached > 0;
+                extraction_budget_exceeded = ensured.budget_exceeded;
+                quality = ensured.quality.clone();
+                capability_mask = FactCoverage::from_layers(&["manifest"]);
+
+                let built_or_cached: HashSet<_> = ensured
+                    .built_file_ids
+                    .iter()
+                    .chain(ensured.cached_file_ids.iter())
+                    .copied()
+                    .collect();
+                for fid in &sync_batch {
+                    if !built_or_cached.contains(fid) {
+                        extraction_failed_ids.push(*fid);
+                    }
+                }
+            } else if already_materialized > 0 {
+                triggered_lazy = true;
+            }
+
+            for fid in extraction_failed_ids
+                .iter()
+                .chain(scan.unreadable_file_ids.iter())
+            {
+                if !deferred_file_ids.contains(fid) {
+                    deferred_file_ids.push(*fid);
+                }
+            }
+
+            let all_hits_accounted_for = scan.hits.len() == scan.total_matched;
+            let all_sync_ok = extraction_failed_ids.is_empty() && !extraction_budget_exceeded;
+            let exhaustive_cold_proof = inventory_discovery_complete
+                && scan.exhaustive
+                && all_hits_accounted_for
+                && !over_sync_cap
+                && all_sync_ok
+                && deferred_file_ids.is_empty();
+
+            if exhaustive_cold_proof {
+                lazy_covered_scope = true;
+                quality = AnswerQuality::best();
+                capability_mask = FactCoverage::from_layers(&["manifest", "structural"]);
+            } else if inventory_discovery_complete
+                && scan.oversized_skipped > 0
+                && scan.unreadable_file_ids.is_empty()
+                && all_hits_accounted_for
+                && !over_sync_cap
+                && all_sync_ok
+                && deferred_file_ids.is_empty()
+            {
+                oversized_only_gap = Some(scan.oversized_skipped);
+            } else if over_sync_cap || !all_hits_accounted_for {
+                lazy_truncated_for_latency = true;
+                warnings.push(
+                    "Cold search parsed only a bounded file subset; narrow the scope for exact results."
+                        .to_string(),
+                );
+            } else if extraction_budget_exceeded {
+                warnings.push(
+                    "Structural parsing hit budget; narrow the scope for exact results."
+                        .to_string(),
+                );
+            }
+
+            symbols = run_search(true)?;
+        } else if (symbols.is_empty()
             || decorator_needs_refinement
             || inventory_backed
             || !scope_has_structural_coverage)
@@ -364,7 +526,7 @@ impl ScopedSearchService {
                     );
                 }
                 deferred_file_ids.extend(ensured.deferred_file_ids.iter().copied());
-                symbols = run_search()?;
+                symbols = run_search(false)?;
             } else {
                 let mut file_ids = if inventory_backed {
                     self.store
@@ -421,7 +583,7 @@ impl ScopedSearchService {
                     }
 
                     // Re-search after fresh structural data.
-                    symbols = run_search()?;
+                    symbols = run_search(false)?;
                 }
                 // else: scope exists but no files — nothing to extract.
             }
@@ -463,6 +625,12 @@ impl ScopedSearchService {
             SearchCoverage::Partial {
                 reason: "No indexed files".to_string(),
             }
+        } else if let Some(oversized) = oversized_only_gap {
+            SearchCoverage::Partial {
+                reason: format!(
+                    "Scanned scope inventory; {oversized} oversized file(s) (>4 MiB) skipped by candidate scanner"
+                ),
+            }
         } else if lazy_truncated_for_latency
             || (inventory_backed && (!inventory_discovery_complete || !lazy_covered_scope))
         {
@@ -485,6 +653,13 @@ impl ScopedSearchService {
         } else {
             SearchCoverage::Full
         };
+
+        if inventory_backed && matches!(coverage, SearchCoverage::Partial { .. }) {
+            warnings.push(
+                "Using focus file inventory for files not yet present in indexed file facts"
+                    .to_string(),
+            );
+        }
 
         Ok(ScopedSearchResponse {
             results,
@@ -746,61 +921,40 @@ pub fn seed_file_inventory_from_scope(
         .trim_start_matches("./")
         .trim_start_matches('/')
         .trim_end_matches('/');
-    let include_patterns = if normalized_scope.is_empty() || normalized_scope == "." {
-        Vec::new()
+    let scope_opt = if normalized_scope.is_empty() || normalized_scope == "." {
+        None
     } else {
-        vec![
-            normalized_scope.to_string(),
-            format!("{normalized_scope}/**"),
-        ]
+        Some(normalized_scope)
     };
-    let config = DiscoveryConfig {
-        include_patterns,
-        exclude_patterns: Vec::new(),
-        ..Default::default()
-    };
-    let (files, complete) = discover_files_bounded(
+    let (entries, complete) = discover_files_with_metadata_bounded(
         project_root,
-        &config,
+        scope_opt,
+        &DiscoveryConfig::default(),
         COLD_SCOPE_INVENTORY_LIMIT,
         Duration::from_millis(COLD_SCOPE_INVENTORY_TIMEOUT_MS),
     )?;
 
-    for rel in files {
-        let Some(language) = Language::from_path(&rel) else {
-            continue;
-        };
-        let abs_path = project_root.join(&rel);
-        let metadata = match std::fs::symlink_metadata(&abs_path) {
-            Ok(metadata) if metadata.is_file() => metadata,
-            _ => continue,
-        };
-        let rel_path = rel.to_string_lossy().replace('\\', "/");
-        let file_id = types::ids::FileId::generate(&rel_path);
-        let mtime = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or_default();
-
-        #[cfg(unix)]
-        let (inode, dev) = {
-            use std::os::unix::fs::MetadataExt;
-            (metadata.ino() as i64, metadata.dev() as i64)
-        };
-        #[cfg(not(unix))]
-        let (inode, dev) = (0i64, 0i64);
-
-        store.insert_file_inventory(&DiscoveredFile {
-            file_id,
-            path: rel_path,
-            language,
-            mtime,
-            size: metadata.len() as i64,
-            inode,
-            dev,
-        })?;
+    let batch: Vec<DiscoveredFile> = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let rel_path = entry.path.to_string_lossy().replace('\\', "/");
+            if rel_path.is_empty() {
+                return None;
+            }
+            let file_id = types::ids::FileId::generate(&rel_path);
+            Some(DiscoveredFile {
+                file_id,
+                path: rel_path,
+                language: entry.language,
+                mtime: entry.mtime,
+                size: entry.size,
+                inode: entry.inode,
+                dev: entry.dev,
+            })
+        })
+        .collect();
+    if !batch.is_empty() {
+        store.insert_file_inventory_batch(&batch)?;
     }
     Ok(complete)
 }
@@ -1464,5 +1618,112 @@ mod tests {
             vec!["First", "Second"]
         );
         assert!(matches!(response.coverage, SearchCoverage::Full));
+    }
+
+    #[test]
+    fn execute_cold_exhaustive_fast_path_returns_full_under_cap_and_partial_over_cap() {
+        let project = tempfile::tempdir().unwrap();
+        let src = project.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+
+        // 40 cold files: 1 contains `needle_once`, 0 contain `absent_symbol`,
+        // 35 contain `over_cap_fn`.
+        for idx in 0..40 {
+            let mut body = String::from("void unrelated_helper(void) {}\n");
+            if idx == 19 {
+                body.push_str("void needle_once(void) {}\n");
+            }
+            if idx < 35 {
+                body.push_str("void over_cap_fn(void) {}\n");
+            }
+            std::fs::write(src.join(format!("mod_{idx:02}.c")), body).unwrap();
+        }
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.init_schema().unwrap();
+        let materialize =
+            FocusMaterialize::open(Arc::clone(&store), Some(project.path().to_path_buf()));
+        let service = ScopedSearchService::new_with_project_root(
+            Arc::clone(&store),
+            materialize.structural().clone(),
+            Some(project.path().to_path_buf()),
+        );
+
+        // 1. Single match in 40 cold files -> exhaustive proof returns Full on first call.
+        let single = service
+            .execute(ScopedSearchRequest {
+                query: "needle_once".into(),
+                scope: Some("src".into()),
+                analysis: SearchAnalysis::Auto,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            matches!(single.coverage, SearchCoverage::Full),
+            "{single:?}"
+        );
+        assert_eq!(single.total, 1, "{single:?}");
+        assert_eq!(single.results[0].symbol.name, "needle_once");
+        assert!(single.deferred_file_ids.is_empty(), "{single:?}");
+        // Only the 1 matching file should have been parsed into `files`.
+        assert_eq!(store.count_files().unwrap(), 1);
+
+        // 2. Zero matches in 40 cold files -> exhaustive TokenBloom/SIMD proof returns Full.
+        let absent = service
+            .execute(ScopedSearchRequest {
+                query: "absent_symbol".into(),
+                scope: Some("src".into()),
+                analysis: SearchAnalysis::Auto,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            matches!(absent.coverage, SearchCoverage::Full),
+            "{absent:?}"
+        );
+        assert_eq!(absent.total, 0, "{absent:?}");
+        assert!(absent.deferred_file_ids.is_empty(), "{absent:?}");
+        assert_eq!(store.count_files().unwrap(), 1);
+
+        // 3. 35 matching files (> COLD_SEARCH_SYNC_CANDIDATE_CAP = 32):
+        //    1 file (`mod_19`) is already materialized from query 1, leaving 34
+        //    to extract -> 32 extracted sync + 2 deferred.
+        let over_cap = service
+            .execute(ScopedSearchRequest {
+                query: "over_cap_fn".into(),
+                scope: Some("src".into()),
+                analysis: SearchAnalysis::Auto,
+                limit: 50,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            matches!(over_cap.coverage, SearchCoverage::Partial { .. }),
+            "{over_cap:?}"
+        );
+        assert_eq!(over_cap.deferred_file_ids.len(), 2, "{over_cap:?}");
+
+        // Materializing the 2 deferred files lets the next execute prove Full.
+        materialize
+            .structural()
+            .ensure_structural_for_file_ids(&over_cap.deferred_file_ids)
+            .unwrap();
+        let converged = service
+            .execute(ScopedSearchRequest {
+                query: "over_cap_fn".into(),
+                scope: Some("src".into()),
+                analysis: SearchAnalysis::Auto,
+                limit: 50,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            matches!(converged.coverage, SearchCoverage::Full),
+            "{converged:?}"
+        );
+        assert_eq!(converged.total, 35, "{converged:?}");
+        assert!(converged.deferred_file_ids.is_empty(), "{converged:?}");
     }
 }

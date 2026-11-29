@@ -460,6 +460,63 @@ pub fn extract_file_with_mode(
         return Ok(facts);
     }
 
+    // In LazyDataflow mode: pre-compute target unit byte ranges, pruned CFG
+    // function symbols, and disjoint sibling callable skip ranges so lexical
+    // binding, CFG construction, and dataflow query cursors all skip unrelated
+    // sibling functions.
+    let capture_ranges: Option<Vec<(u32, u32)>> =
+        if let ExtractionMode::LazyDataflow { ref window, .. } = mode {
+            Some(
+                window
+                    .units
+                    .iter()
+                    .filter(|u| u.file_id == file_id)
+                    .map(|u| (u.range.start_byte, u.range.end_byte))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+    let capture_ranges_ref: Option<&[(u32, u32)]> = capture_ranges.as_deref();
+
+    let lazy_sibling_skip_ranges: Option<Vec<(u32, u32)>> =
+        if let ExtractionMode::LazyDataflow { ref window, .. } = mode {
+            let file_units: Vec<&types::lazy::AnalysisUnit> = window
+                .units
+                .iter()
+                .filter(|u| u.file_id == file_id)
+                .collect();
+            let mut raw_skips: Vec<(u32, u32)> = symbols
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.kind,
+                        SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor
+                    ) && s.name_range.end_byte < s.range.end_byte
+                        && !file_units.iter().any(|u| {
+                            u.symbol_id == Some(s.id)
+                                || (s.range.start_byte < u.range.end_byte
+                                    && u.range.start_byte < s.range.end_byte)
+                        })
+                })
+                .map(|s| (s.name_range.end_byte, s.range.end_byte))
+                .collect();
+            raw_skips.sort_unstable();
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw_skips.len());
+            for (s, e) in raw_skips {
+                if let Some(last) = merged.last_mut()
+                    && s <= last.1
+                {
+                    last.1 = last.1.max(e);
+                } else {
+                    merged.push((s, e));
+                }
+            }
+            Some(merged)
+        } else {
+            None
+        };
+
     // 7a. Extract lexical bindings (P7: skip if unsupported)
     let mut lexical_failed = false;
     let (bindings, binding_uses) = if frontend.lexical.capability().is_supported() {
@@ -468,6 +525,7 @@ pub fn extract_file_with_mode(
             &ectx,
             &scopes,
             &symbols,
+            lazy_sibling_skip_ranges.as_deref(),
         )
         .unwrap_or_else(|e| {
             diagnostics.push(ExtractDiagnostic {
@@ -487,9 +545,35 @@ pub fn extract_file_with_mode(
     };
 
     // Build CFG before use-def resolution. Structural mode still skips both.
+    // In LazyDataflow mode, construct CFGs ONLY for callables belonging to the
+    // requested window units (skipping all sibling functions in large files).
     let mut cfg_failed = false;
     let cfg_result = if mode.produces_cfg() && frontend.capability.features.cfg.is_supported() {
-        super::cfg_builder::build_cfg_for_functions(language, root, &symbols, source_bytes)
+        let lazy_cfg_symbols: Option<Vec<SymbolDef>> =
+            if let ExtractionMode::LazyDataflow { ref window, .. } = mode {
+                let file_units: Vec<&types::lazy::AnalysisUnit> = window
+                    .units
+                    .iter()
+                    .filter(|u| u.file_id == file_id)
+                    .collect();
+                Some(
+                    symbols
+                        .iter()
+                        .filter(|s| {
+                            file_units.iter().any(|u| {
+                                u.symbol_id == Some(s.id)
+                                    || (s.range.start_byte >= u.range.start_byte
+                                        && s.range.end_byte <= u.range.end_byte)
+                            })
+                        })
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        let cfg_symbols_slice = lazy_cfg_symbols.as_deref().unwrap_or(&symbols);
+        super::cfg_builder::build_cfg_for_functions(language, root, cfg_symbols_slice, source_bytes)
             .unwrap_or_else(|e| {
                 diagnostics.push(ExtractDiagnostic {
                     level: DiagnosticLevel::Warning,
@@ -505,22 +589,6 @@ pub fn extract_file_with_mode(
 
     // 7b. Build dataflow graph (P7: skip in Structural mode)
     let mut budget_exceeded = false;
-
-    // In LazyDataflow mode: compute capture byte ranges from window
-    let capture_ranges: Option<Vec<(u32, u32)>> =
-        if let ExtractionMode::LazyDataflow { ref window, .. } = mode {
-            Some(
-                window
-                    .units
-                    .iter()
-                    .filter(|u| u.file_id == file_id)
-                    .map(|u| (u.range.start_byte, u.range.end_byte))
-                    .collect(),
-            )
-        } else {
-            None
-        };
-    let capture_ranges_ref: Option<&[(u32, u32)]> = capture_ranges.as_deref();
 
     let mut dataflow_failed = false;
     let (mut data_nodes, mut dataflow_edges) = if mode.produces_dataflow()
@@ -3181,5 +3249,224 @@ namespace {
             facts.layer, "structural",
             "Structural mode must have layer 'structural'"
         );
+    }
+
+    #[test]
+    fn lazy_dataflow_pruned_large_file_matches_full_extraction_across_languages() {
+        use std::collections::HashSet;
+        use types::lazy::{AnalysisUnit, LazyWindow};
+
+        let mut cases: Vec<(Language, &str, String, &str)> = Vec::new();
+
+        #[cfg(feature = "typescript")]
+        {
+            let mut src = String::from("const GLOBAL_BIAS = 7;\n");
+            for i in 0..50 {
+                src.push_str(&format!(
+                    "export function sibling_{i}(a: number): number {{ const tmp = a + {i}; return tmp * 2; }}\n"
+                ));
+            }
+            src.push_str(
+                "export function targetFn(input: number): number {\n\
+                    let acc = input + GLOBAL_BIAS;\n\
+                    if (acc > 10) {\n\
+                        acc = sibling_0(acc);\n\
+                    } else {\n\
+                        acc = acc + 1;\n\
+                    }\n\
+                    const fnInner = (z: number) => z + acc;\n\
+                    return fnInner(acc);\n\
+                 }\n",
+            );
+            for i in 50..65 {
+                src.push_str(&format!(
+                    "export function sibling_{i}(b: number): number {{ let v = b - {i}; return v; }}\n"
+                ));
+            }
+            cases.push((Language::TypeScript, "big.ts", src, "targetFn"));
+        }
+
+        #[cfg(feature = "c")]
+        {
+            let mut src = String::from("static int g_seed = 3;\n");
+            for i in 0..50 {
+                src.push_str(&format!(
+                    "int sib_{i}(int x) {{ int y = x + {i}; return y; }}\n"
+                ));
+            }
+            src.push_str(
+                "int target_c(int n) {\n\
+                    int total = n + g_seed;\n\
+                    if (total > 0) { total = sib_0(total); }\n\
+                    return total;\n\
+                 }\n",
+            );
+            cases.push((Language::C, "big.c", src, "target_c"));
+        }
+
+        #[cfg(feature = "python")]
+        {
+            let mut src = String::from("GLOBAL_K = 9\n");
+            for i in 0..40 {
+                src.push_str(&format!(
+                    "def sib_{i}(x):\n    y = x + {i}\n    return y\n\n"
+                ));
+            }
+            src.push_str(
+                "def target_py(n):\n\
+                    acc = n + GLOBAL_K\n\
+                    if acc > 5:\n\
+                        acc = sib_0(acc)\n\
+                    return acc\n",
+            );
+            cases.push((Language::Python, "big.py", src, "target_py"));
+        }
+
+        #[cfg(feature = "rust")]
+        {
+            let mut src = String::from("const BASE: i32 = 5;\n");
+            for i in 0..40 {
+                src.push_str(&format!(
+                    "fn sib_{i}(x: i32) -> i32 {{ let y = x + {i}; y }}\n"
+                ));
+            }
+            src.push_str(
+                "fn target_rs(n: i32) -> i32 {\n\
+                    let mut acc = n + BASE;\n\
+                    if acc > 0 { acc = sib_0(acc); }\n\
+                    acc\n\
+                 }\n",
+            );
+            cases.push((Language::Rust, "big.rs", src, "target_rs"));
+        }
+
+        for (lang, path_str, source, target_name) in cases {
+            let Some(frontend) = crate::create_frontend(lang) else {
+                continue;
+            };
+            let file_id = FileId::generate(path_str);
+            let path = std::path::Path::new(path_str);
+
+            let full = extract_file_with_mode(
+                &frontend,
+                file_id,
+                path,
+                &source,
+                "hash_eq",
+                ExtractionMode::Full,
+                &(),
+            )
+            .unwrap();
+
+            let target_sym = full
+                .symbols
+                .iter()
+                .find(|s| s.name == target_name)
+                .unwrap_or_else(|| panic!("target symbol {target_name} missing in {path_str}"));
+
+            let unit = AnalysisUnit::from_function(file_id, target_sym.id, target_sym.range);
+            let window = LazyWindow {
+                seed_unit: unit.clone(),
+                units: vec![unit],
+                variable_focus: None,
+                truncated: false,
+                units_built: 0,
+                units_cached: 0,
+                units_pending: 0,
+                pending_job_ids: Vec::new(),
+                quality: None,
+                capability_mask: types::structs::FactCoverage::default(),
+            };
+
+            let lazy = extract_file_with_mode(
+                &frontend,
+                file_id,
+                path,
+                &source,
+                "hash_eq",
+                ExtractionMode::LazyDataflow {
+                    include_parameter_outputs: true,
+                    window,
+                    callsites: full.callsites.clone(),
+                },
+                &(),
+            )
+            .unwrap();
+
+            // Expected Full facts filtered identically to the single target unit.
+            let inside = |r: &TextRange| {
+                r.start_byte >= target_sym.range.start_byte
+                    && r.end_byte <= target_sym.range.end_byte
+            };
+            let full_binding_ids: HashSet<_> = full
+                .bindings
+                .iter()
+                .filter(|b| inside(&b.range))
+                .map(|b| b.id)
+                .collect();
+            let lazy_binding_ids: HashSet<_> = lazy.bindings.iter().map(|b| b.id).collect();
+            assert_eq!(
+                lazy_binding_ids, full_binding_ids,
+                "{lang:?}: pruned LazyDataflow bindings must match Full"
+            );
+
+            let full_cfg_nodes: HashSet<_> = full
+                .cfg_nodes
+                .iter()
+                .filter(|n| n.function_id == target_sym.id)
+                .map(|n| n.id)
+                .collect();
+            let lazy_cfg_nodes: HashSet<_> = lazy.cfg_nodes.iter().map(|n| n.id).collect();
+            assert_eq!(
+                lazy_cfg_nodes, full_cfg_nodes,
+                "{lang:?}: pruned LazyDataflow CFG nodes must match Full"
+            );
+            let full_cfg_edges: HashSet<_> = full
+                .cfg_edges
+                .iter()
+                .filter(|e| {
+                    full_cfg_nodes.contains(&e.source) && full_cfg_nodes.contains(&e.target)
+                })
+                .map(|e| (e.source, e.target, e.kind))
+                .collect();
+            let lazy_cfg_edges: HashSet<_> = lazy
+                .cfg_edges
+                .iter()
+                .map(|e| (e.source, e.target, e.kind))
+                .collect();
+            assert_eq!(
+                lazy_cfg_edges, full_cfg_edges,
+                "{lang:?}: pruned LazyDataflow CFG edges must match Full"
+            );
+
+            let full_data_nodes: HashSet<_> = full
+                .data_nodes
+                .iter()
+                .filter(|n| inside(&n.range))
+                .map(|n| n.id)
+                .collect();
+            let lazy_data_nodes: HashSet<_> = lazy.data_nodes.iter().map(|n| n.id).collect();
+            assert_eq!(
+                lazy_data_nodes, full_data_nodes,
+                "{lang:?}: pruned LazyDataflow DataNodes must match Full"
+            );
+            let full_data_edges: HashSet<_> = full
+                .dataflow_edges
+                .iter()
+                .filter(|e| {
+                    full_data_nodes.contains(&e.source) && full_data_nodes.contains(&e.target)
+                })
+                .map(|e| (e.source, e.target, e.kind))
+                .collect();
+            let lazy_data_edges: HashSet<_> = lazy
+                .dataflow_edges
+                .iter()
+                .map(|e| (e.source, e.target, e.kind))
+                .collect();
+            assert_eq!(
+                lazy_data_edges, full_data_edges,
+                "{lang:?}: pruned LazyDataflow DataFlowEdges must match Full"
+            );
+        }
     }
 }

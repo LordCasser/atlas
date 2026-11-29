@@ -33,15 +33,26 @@ use crate::closure_planner::IncludeRoot;
 use crate::focus::materialize::{CandidateProvider, DefaultCandidateProvider, FocusMaterialize};
 
 use super::bootstrap::BootstrapManager;
+use super::candidate_scanner::terminal_identifier;
 use super::engine::ClosureEngine;
-use super::job_tracker::JobTracker;
+use super::job_tracker::{CompletedJobRegion, JobTracker};
 use super::query::{QueryIntent, QueryNeed};
 use super::scheduler::{self, FocusPriority, FocusScheduler};
-use super::types::{ClosureStrategy, Direction, FocusSeed, FocusWindow, WindowBudget};
+use super::types::{
+    ClosureStrategy, Direction, FocusSeed, FocusWindow, RegionCoverage, WindowBudget,
+};
+use super::writer_coordinator::ProjectWriteCoordinator;
 
 /// Maximum time a foreground MCP request should wait for initial file
 /// inventory. Bootstrap continues in the background after this deadline.
 const BOOTSTRAP_MIN_READY_WAIT_MS: u64 = 5_000;
+/// Foreground wall-clock budget for synchronous single-function dataflow
+/// (`SemanticFunction`: `lifecycle` / `branch_diff`). Exceeding this falls back
+/// cleanly to the background `Sync` blocking closure.
+const FOREGROUND_SEMANTIC_DATAFLOW_BUDGET_MS: u64 = 8_000;
+/// Number of top-ranked cold symbol candidates probed via lightweight
+/// `ExtractionMode::Manifest` in `locate_calls_seed` to confirm true defining files.
+const SEED_MANIFEST_PROBE_LIMIT: usize = 5;
 /// Maximum number of independent hot regions kept in memory for
 /// in-memory (non-persistent) stores.  When exceeded, the shallowest
 /// and oldest region is evicted.  Persistent stores keep all regions
@@ -68,13 +79,25 @@ fn strategies_for(
     match intent {
         QueryIntent::SemanticFunction { .. } => Vec::new(),
         QueryIntent::SymbolDetail { .. } => vec![import, ClosureStrategy::SameDirectory],
-        QueryIntent::Calls { direction, .. } => vec![
-            ClosureStrategy::CallGraph {
-                direction: call_direction(direction.as_deref()),
-                depth: 1,
-            },
-            import,
-        ],
+        QueryIntent::Calls {
+            direction, depth, ..
+        } => {
+            let dir = call_direction(direction.as_deref());
+            // Fixed 1-hop outgoing calls benefit from 2-hop foreground import
+            // resolution so barrel/re-export files resolve synchronously.
+            let outgoing_import = if !background && dir == Direction::Outgoing && depth.is_none() {
+                ClosureStrategy::ImportNeighborhood { depth: 2 }
+            } else {
+                import
+            };
+            vec![
+                ClosureStrategy::CallGraph {
+                    direction: dir,
+                    depth: 1,
+                },
+                outgoing_import,
+            ]
+        }
         QueryIntent::Context { .. } => vec![
             ClosureStrategy::CallGraph {
                 direction: Direction::Both,
@@ -154,6 +177,53 @@ fn iterations_for(intent: &QueryIntent, background: bool) -> u32 {
     }
 }
 
+/// Whether an intent's own answer is completely satisfied by its synchronous
+/// foreground closure (provided no foreground extraction jobs remain pending).
+///
+/// For these intents, speculative background neighborhood expansion is routed to
+/// `FocusResult::warming_closure_ids` at low priority instead of blocking the
+/// current response in `pending_closure_ids`.
+pub(crate) fn is_foreground_complete_intent(intent: &QueryIntent) -> bool {
+    match intent {
+        QueryIntent::SymbolDetail { .. } | QueryIntent::TracePoint { .. } => true,
+        QueryIntent::Calls {
+            direction, depth, ..
+        } => direction.as_deref() == Some("outgoing") && depth.is_none(),
+        _ => false,
+    }
+}
+
+/// Required analytical directions/layers for a query intent to consider an
+/// existing [`HotRegion`] already covered.
+fn required_region_coverage(intent: &QueryIntent) -> RegionCoverage {
+    match intent {
+        QueryIntent::Calls { direction, .. } => match direction.as_deref() {
+            Some("incoming") => RegionCoverage::INCOMING,
+            Some("outgoing") => RegionCoverage::OUTGOING,
+            _ => RegionCoverage::OUTGOING.union(RegionCoverage::INCOMING),
+        },
+        QueryIntent::Impact { semantic: true, .. } => {
+            RegionCoverage::INCOMING.union(RegionCoverage::DATAFLOW)
+        }
+        QueryIntent::Impact {
+            semantic: false, ..
+        } => RegionCoverage::INCOMING,
+        QueryIntent::Path { .. } => RegionCoverage::OUTGOING,
+        QueryIntent::Explore { .. } => RegionCoverage::OUTGOING.union(RegionCoverage::INCOMING),
+        QueryIntent::Context { .. } => RegionCoverage::OUTGOING
+            .union(RegionCoverage::INCOMING)
+            .union(RegionCoverage::TYPE),
+        QueryIntent::SemanticFunction { .. } | QueryIntent::TracePoint { .. } => {
+            RegionCoverage::DATAFLOW
+        }
+        QueryIntent::TraceVariable { .. } => RegionCoverage::OUTGOING
+            .union(RegionCoverage::INCOMING)
+            .union(RegionCoverage::TYPE)
+            .union(RegionCoverage::DATAFLOW),
+        QueryIntent::SymbolDetail { .. } | QueryIntent::Search { .. } => RegionCoverage::NONE,
+    }
+}
+
 // ── AccessStrategy ───────────────────────────────────────────────────────────────
 
 /// Whether the project has a full index or needs focus-driven analysis.
@@ -179,8 +249,16 @@ pub struct FocusResult {
     pub quality: Option<AnswerQuality>,
     /// For Focus mode: known gaps.
     pub gaps: Vec<KnownGap>,
-    /// For Focus mode: pending closure IDs being built in background.
+    /// For Focus mode: query-blocking pending closure IDs being built in background.
+    ///
+    /// Only jobs that change the correctness or completeness of THIS query belong
+    /// here; they drive `analysis.retry_after_ms` and MCP's interactive settle gate.
     pub pending_closure_ids: Vec<String>,
+    /// For Focus mode: non-blocking speculative hot-region warming closure IDs.
+    ///
+    /// These run asynchronously in the background and feed graph refreshes once
+    /// complete, but NEVER block or withhold the current foreground-complete query.
+    pub warming_closure_ids: Vec<String>,
     /// Raw extraction jobs encountered by foreground closure preparation.
     ///
     /// These come from `extraction_jobs` in-flight de-duplication. They are
@@ -226,6 +304,7 @@ impl FocusResult {
         let mut files = self.built_files.clone();
         if let Some(tracker) = &self.job_tracker {
             files.extend(tracker.built_files_for(&self.pending_closure_ids));
+            files.extend(tracker.built_files_for(&self.warming_closure_ids));
         }
         let mut seen = HashSet::new();
         files.retain(|file_id| seen.insert(*file_id));
@@ -245,6 +324,7 @@ pub struct FocusRuntime {
     project_root: Option<PathBuf>,
     bootstrap: BootstrapManager,
     scheduler: Arc<std::sync::Mutex<FocusScheduler>>,
+    coordinator: Arc<ProjectWriteCoordinator>,
     closure_engine: Option<ClosureEngine>,
     started: AtomicBool,
     /// Join handle for the background worker thread (if spawned).
@@ -262,12 +342,14 @@ pub struct FocusRuntime {
     /// Foreground jobs are marked done immediately; background
     /// jobs are marked by the scheduler on completion.
     job_tracker: Arc<JobTracker>,
-    /// Active or failed file warming job per source region, together with the
-    /// incomplete seed that the job was required to materialize. Successful
-    /// entries are replaced only when that seed completed and a later query
-    /// still has incomplete files in the region. A completed job whose seed is
-    /// still incomplete remains terminal so resume cannot enqueue it forever.
-    file_focus_jobs: HashMap<String, (String, FileId)>,
+    /// Active or failed file warming job per bounded batch key, together with
+    /// the incomplete files that the job was required to materialize. A
+    /// completed job that made zero progress across its batch remains terminal
+    /// so resume cannot enqueue it forever.
+    file_focus_jobs: HashMap<String, (String, Vec<FileId>)>,
+    /// Files already queued for low-priority `Investigation` warming during
+    /// this runtime session (deduplication guard).
+    warmed_investigation_files: HashSet<FileId>,
 }
 
 // ── Hot region tracking ────────────────────────────────────────────────────
@@ -299,16 +381,47 @@ impl Default for HotRegionTracker {
 #[derive(Debug)]
 struct HotRegion {
     id: String,
-    files: HashSet<FileId>,
+    /// Structurally materialized core files inside this hot region.
+    core_files: HashSet<FileId>,
+    /// Outer frontier files (e.g. `resolution_symbols` import dependencies)
+    /// not yet promoted into `core_files`. Strictly disjoint from `core_files`.
     boundary_files: HashSet<FileId>,
+    /// Bitmask of directions/layers covered by closures merged into this region.
+    coverage_mask: RegionCoverage,
     depth: u32,
     pending_closure_ids: Vec<String>,
+    /// Target `(depth, coverage_mask)` promised by each in-flight closure job
+    /// attached to this region; promoted into `(depth, coverage_mask)` once the
+    /// job finishes cleanly in `JobTracker`.
+    pending_job_targets: HashMap<String, (u32, RegionCoverage)>,
+}
+
+impl HotRegion {
+    fn effective_depth(&self) -> u32 {
+        let pending_max = self
+            .pending_job_targets
+            .values()
+            .map(|(d, _)| *d)
+            .max()
+            .unwrap_or(0);
+        self.depth.max(pending_max)
+    }
 }
 
 #[derive(Debug, Clone)]
 struct BoundaryHit {
     region_id: String,
     depth: u32,
+    coverage_mask: RegionCoverage,
+    in_core: bool,
+}
+
+impl BoundaryHit {
+    fn covers(&self, required_depth: u32, required_coverage: RegionCoverage) -> bool {
+        self.in_core
+            && self.depth >= required_depth
+            && self.coverage_mask.contains(required_coverage)
+    }
 }
 
 impl HotRegionTracker {
@@ -324,57 +437,91 @@ impl HotRegionTracker {
     }
 
     fn boundary_hit_for_file(&self, file_id: FileId) -> Option<BoundaryHit> {
+        // Prefer core hits over boundary-only hits when multiple regions exist.
+        if let Some(region) = self
+            .regions
+            .iter()
+            .find(|region| region.core_files.contains(&file_id))
+        {
+            return Some(BoundaryHit {
+                region_id: region.id.clone(),
+                depth: region.depth,
+                coverage_mask: region.coverage_mask,
+                in_core: true,
+            });
+        }
         self.regions
             .iter()
-            .find(|region| {
-                region.boundary_files.contains(&file_id) || region.files.contains(&file_id)
-            })
+            .find(|region| region.boundary_files.contains(&file_id))
             .map(|region| BoundaryHit {
                 region_id: region.id.clone(),
                 depth: region.depth,
+                coverage_mask: region.coverage_mask,
+                in_core: false,
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn observe_closure(
         &mut self,
         seed_file_id: Option<FileId>,
-        built_files: &[FileId],
+        core_files: &[FileId],
+        boundary_files: &[FileId],
         pending_closure_ids: &[String],
         covered_depth: u32,
+        coverage_mask: RegionCoverage,
+        pending_target_depth: u32,
+        pending_target_coverage: RegionCoverage,
     ) -> Option<String> {
-        if seed_file_id.is_none() && built_files.is_empty() {
+        if seed_file_id.is_none() && core_files.is_empty() && boundary_files.is_empty() {
             return None;
         }
 
-        let mut region = match self.find_region_index(seed_file_id, built_files) {
+        let mut region = match self.find_region_index(seed_file_id, core_files, boundary_files) {
             Some(index) => self.regions.remove(index),
             None => {
                 let id = format!("hr_{}", self.next_region_id);
                 self.next_region_id += 1;
                 HotRegion {
                     id,
-                    files: HashSet::new(),
+                    core_files: HashSet::new(),
                     boundary_files: HashSet::new(),
+                    coverage_mask: RegionCoverage::NONE,
                     depth: 0,
                     pending_closure_ids: Vec::new(),
+                    pending_job_targets: HashMap::new(),
                 }
             }
         };
 
         region.depth = region.depth.max(covered_depth);
+        region.coverage_mask = region.coverage_mask.union(coverage_mask);
 
         if let Some(file_id) = seed_file_id {
-            region.files.insert(file_id);
-            region.boundary_files.insert(file_id);
+            region.core_files.insert(file_id);
+            region.boundary_files.remove(&file_id);
         }
-        for file_id in built_files {
-            region.files.insert(*file_id);
-            region.boundary_files.insert(*file_id);
+        for &file_id in core_files {
+            region.core_files.insert(file_id);
+            region.boundary_files.remove(&file_id);
+        }
+        for &file_id in boundary_files {
+            if !region.core_files.contains(&file_id) {
+                region.boundary_files.insert(file_id);
+            }
         }
         for closure_id in pending_closure_ids {
             if !region.pending_closure_ids.contains(closure_id) {
                 region.pending_closure_ids.push(closure_id.clone());
             }
+            region
+                .pending_job_targets
+                .entry(closure_id.clone())
+                .and_modify(|(d, cov)| {
+                    *d = (*d).max(pending_target_depth);
+                    *cov = cov.union(pending_target_coverage);
+                })
+                .or_insert((pending_target_depth, pending_target_coverage));
         }
 
         let region_id = region.id.clone();
@@ -391,7 +538,7 @@ impl HotRegionTracker {
                 .iter()
                 .enumerate()
                 .filter(|(idx, _)| *idx != touched_idx)
-                .min_by_key(|(idx, region)| (region.depth, *idx))
+                .min_by_key(|(idx, region)| (region.effective_depth(), *idx))
                 .map(|(idx, _)| idx);
 
             if let Some(idx) = evict_idx {
@@ -408,7 +555,78 @@ impl HotRegionTracker {
         Some(region_id)
     }
 
-    fn reusable_jobs(&self, region_id: &str, tracker: &JobTracker) -> Vec<String> {
+    /// Merge a completed background closure into its matching region IN-PLACE
+    /// (without disturbing user LRU recency order). If no region matches yet,
+    /// creates a new region.
+    fn merge_completed_region(&mut self, completed: CompletedJobRegion) {
+        if let Some(idx) = self.find_region_index(
+            completed.seed_file_id,
+            &completed.core_files,
+            &completed.boundary_files,
+        ) {
+            let region = &mut self.regions[idx];
+            region.depth = region.depth.max(completed.depth);
+            region.coverage_mask = region.coverage_mask.union(completed.coverage_mask);
+            if let Some(file_id) = completed.seed_file_id {
+                region.core_files.insert(file_id);
+                region.boundary_files.remove(&file_id);
+            }
+            for &file_id in &completed.core_files {
+                region.core_files.insert(file_id);
+                region.boundary_files.remove(&file_id);
+            }
+            for &file_id in &completed.boundary_files {
+                if !region.core_files.contains(&file_id) {
+                    region.boundary_files.insert(file_id);
+                }
+            }
+        } else {
+            self.observe_closure(
+                completed.seed_file_id,
+                &completed.core_files,
+                &completed.boundary_files,
+                &[],
+                completed.depth,
+                completed.coverage_mask,
+                0,
+                RegionCoverage::NONE,
+            );
+        }
+    }
+
+    /// Promote target `(depth, coverage_mask)` for any tracked background jobs
+    /// that have completed cleanly in `tracker`.
+    fn sync_completed_job_targets(&mut self, tracker: &JobTracker) {
+        for region in &mut self.regions {
+            let completed_ids: Vec<String> = region
+                .pending_job_targets
+                .keys()
+                .filter(|job_id| {
+                    let ids = std::slice::from_ref(*job_id);
+                    tracker.pending_count(ids) == 0
+                })
+                .cloned()
+                .collect();
+            for job_id in completed_ids {
+                if let Some((target_depth, target_cov)) = region.pending_job_targets.remove(&job_id)
+                {
+                    let ids = std::slice::from_ref(&job_id);
+                    if tracker.failures_for(ids).is_empty() {
+                        region.depth = region.depth.max(target_depth);
+                        region.coverage_mask = region.coverage_mask.union(target_cov);
+                    }
+                }
+            }
+        }
+    }
+
+    fn reusable_jobs(
+        &self,
+        region_id: &str,
+        tracker: &JobTracker,
+        required_depth: u32,
+        required_coverage: RegionCoverage,
+    ) -> Vec<String> {
         self.regions
             .iter()
             .find(|region| region.id == region_id)
@@ -418,7 +636,17 @@ impl HotRegionTracker {
                     .iter()
                     .filter(|job_id| {
                         let ids = std::slice::from_ref(*job_id);
-                        tracker.pending_count(ids) > 0 || !tracker.failures_for(ids).is_empty()
+                        let active_or_failed =
+                            tracker.pending_count(ids) > 0 || !tracker.failures_for(ids).is_empty();
+                        if !active_or_failed {
+                            return false;
+                        }
+                        region
+                            .pending_job_targets
+                            .get(*job_id)
+                            .is_none_or(|(d, cov)| {
+                                *d >= required_depth && cov.contains(required_coverage)
+                            })
                     })
                     .cloned()
                     .collect()
@@ -429,14 +657,17 @@ impl HotRegionTracker {
     fn find_region_index(
         &self,
         seed_file_id: Option<FileId>,
-        built_files: &[FileId],
+        core_files: &[FileId],
+        boundary_files: &[FileId],
     ) -> Option<usize> {
         self.regions.iter().position(|region| {
             seed_file_id.is_some_and(|file_id| {
-                region.boundary_files.contains(&file_id) || region.files.contains(&file_id)
-            }) || built_files.iter().any(|file_id| {
-                region.boundary_files.contains(file_id) || region.files.contains(file_id)
-            })
+                region.core_files.contains(&file_id) || region.boundary_files.contains(&file_id)
+            }) || core_files.iter().any(|file_id| {
+                region.core_files.contains(file_id) || region.boundary_files.contains(file_id)
+            }) || boundary_files
+                .iter()
+                .any(|file_id| region.core_files.contains(file_id))
         })
     }
 }
@@ -462,13 +693,17 @@ impl FocusRuntime {
     ) -> Self {
         let is_persistent = store.db_path().to_string_lossy() != ":memory:";
         let job_tracker = Arc::new(JobTracker::new());
+        let scheduler_inner =
+            FocusScheduler::new(store.clone()).with_job_tracker(Arc::clone(&job_tracker));
+        let coordinator = scheduler_inner.coordinator();
+        let mut bootstrap = BootstrapManager::new(store.clone(), project_root.clone());
+        bootstrap.set_foreground_active_flag(coordinator.foreground_active_flag());
         Self {
-            store: store.clone(),
-            project_root: project_root.clone(),
-            bootstrap: BootstrapManager::new(store.clone(), project_root.clone()),
-            scheduler: Arc::new(std::sync::Mutex::new(
-                FocusScheduler::new(store).with_job_tracker(Arc::clone(&job_tracker)),
-            )),
+            store,
+            project_root,
+            bootstrap,
+            scheduler: Arc::new(std::sync::Mutex::new(scheduler_inner)),
+            coordinator,
             closure_engine: None,
             started: AtomicBool::new(false),
             bg_handle: None,
@@ -480,6 +715,7 @@ impl FocusRuntime {
             },
             job_tracker,
             file_focus_jobs: HashMap::new(),
+            warmed_investigation_files: HashSet::new(),
         }
     }
 
@@ -531,6 +767,7 @@ impl FocusRuntime {
                 quality: None,
                 gaps: Vec::new(),
                 pending_closure_ids: Vec::new(),
+                warming_closure_ids: Vec::new(),
                 pending_extraction_job_ids: Vec::new(),
                 closure_id: None,
                 seed_symbol_id: None,
@@ -542,6 +779,13 @@ impl FocusRuntime {
         }
 
         // ── Focus path ──────────────────────────────────────────────────
+        // Merge any completed background closures back into HotRegionTracker
+        // before deciding whether this seed/intent is already covered.
+        self.drain_completed_hot_regions();
+
+        // Preempt low-priority Bootstrap Tier 1 bloom writes and speculative
+        // warming closures while this interactive foreground query runs.
+        let _fg_guard = self.coordinator.enter_foreground_owned();
 
         // 1. Ensure bootstrap is started and minimum tier is ready
         self.ensure_started();
@@ -577,7 +821,11 @@ impl FocusRuntime {
             .closure_engine
             .as_ref()
             .context("ClosureEngine not initialized")?;
-        let closure = engine.build_closure(&minimal_window, &closure_id)?;
+        let closure = if matches!(intent, QueryIntent::SemanticFunction { .. }) {
+            engine.build_seed_only_closure(&minimal_window, &closure_id)?
+        } else {
+            engine.build_closure(&minimal_window, &closure_id)?
+        };
 
         // 5. Compute coverage distribution from the closure_coverage table.
         let coverage_counts: Option<HashMap<String, usize>> = self
@@ -629,9 +877,49 @@ impl FocusRuntime {
 
         // Mark foreground closure as immediately done in the tracker.
         self.job_tracker.mark_done(&closure_id);
-        let pending_closure_ids: Vec<String> = Vec::new();
+        let mut pending_ids: Vec<String> = Vec::new();
+        let mut warming_ids: Vec<String> = Vec::new();
 
-        // 6. Enqueue background expansion
+        // 5c. Foreground synchronous single-function dataflow for SemanticFunction
+        // (`lifecycle` / `branch_diff`). Only falls back to a background Sync
+        // blocking job if foreground build fails, times out, or has no disk root.
+        let mut needs_dataflow = intent.required_analysis() == QueryNeed::Dataflow
+            && !matches!(
+                intent,
+                QueryIntent::SemanticFunction { .. }
+                    if !matches!(language, Language::C | Language::Cpp)
+            );
+        if needs_dataflow
+            && matches!(intent, QueryIntent::SemanticFunction { .. })
+            && self.project_root.is_some()
+            && !closure.files.is_empty()
+            && closure.pending_extraction_job_ids.is_empty()
+            && let Some(engine) = self.closure_engine.as_ref()
+        {
+            match engine.build_dataflow_for_closure_with_timeout(
+                &closure_id,
+                &seed,
+                0,
+                &closure.files,
+                Duration::from_millis(FOREGROUND_SEMANTIC_DATAFLOW_BUDGET_MS),
+            ) {
+                Ok(built) if built > 0 => {
+                    needs_dataflow = false;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(
+                        closure_id = %closure_id,
+                        error = %err,
+                        "foreground SemanticFunction dataflow fell back to background Sync queue"
+                    );
+                }
+            }
+        }
+
+        // 6. Enqueue background expansion:
+        //    - Query-blocking work → `pending_closure_ids`
+        //    - Speculative warming for foreground-complete intents → `warming_closure_ids`
         let background_iterations = iterations_for(intent, true);
         let background_budget = WindowBudget {
             max_iterations: background_iterations,
@@ -645,46 +933,91 @@ impl FocusRuntime {
             language,
             max_iterations: background_iterations,
         };
-        let mut pending_ids = pending_closure_ids;
-        let needs_dataflow = intent.required_analysis() == QueryNeed::Dataflow
-            && !matches!(
-                intent,
-                QueryIntent::SemanticFunction { .. }
-                    if !matches!(language, Language::C | Language::Cpp)
-            );
+        let foreground_complete = is_foreground_complete_intent(intent)
+            && closure.pending_extraction_job_ids.is_empty()
+            && !closure.files.is_empty();
+        let required_coverage = required_region_coverage(intent);
+        let foreground_coverage = RegionCoverage::from_strategies(
+            &minimal_window.strategies,
+            intent.required_analysis() == QueryNeed::Dataflow && !needs_dataflow,
+        );
+        let background_target_coverage =
+            RegionCoverage::from_strategies(&bg_window.strategies, needs_dataflow)
+                .union(required_coverage);
+
         if background_iterations > 0 || needs_dataflow {
-            let priority = if needs_dataflow {
-                FocusPriority::Sync
-            } else {
-                FocusPriority::UserFocus
-            };
-            // A structural hot-region job cannot satisfy a dataflow query.
-            // Dataflow intents therefore enqueue their own Sync-grade closure;
-            // resume reuses that exact tracked job through the query snapshot.
             if needs_dataflow {
-                let closure_id = self.scheduler.lock().unwrap().enqueue(bg_window, priority);
-                pending_ids.push(closure_id);
+                let job_id = self
+                    .scheduler
+                    .lock()
+                    .unwrap()
+                    .enqueue(bg_window, FocusPriority::Sync);
+                pending_ids.push(job_id);
+            } else if foreground_complete {
+                // Foreground closure already answers this query completely.
+                // Enqueue neighborhood expansion solely as non-blocking warming.
+                let already_covered = boundary_hit.as_ref().is_some_and(|hit| {
+                    hit.covers(background_iterations, required_coverage)
+                        || !self
+                            .hot_regions
+                            .reusable_jobs(
+                                &hit.region_id,
+                                &self.job_tracker,
+                                background_iterations,
+                                required_coverage,
+                            )
+                            .is_empty()
+                });
+                if !already_covered {
+                    let job_id = self
+                        .scheduler
+                        .lock()
+                        .unwrap()
+                        .enqueue(bg_window, FocusPriority::Recent);
+                    warming_ids.push(job_id);
+                }
             } else if let Some(hit) = boundary_hit.as_ref() {
-                let reusable = self
-                    .hot_regions
-                    .reusable_jobs(&hit.region_id, &self.job_tracker);
+                let reusable = self.hot_regions.reusable_jobs(
+                    &hit.region_id,
+                    &self.job_tracker,
+                    background_iterations,
+                    required_coverage,
+                );
                 if !reusable.is_empty() {
                     pending_ids.extend(reusable);
-                } else if hit.depth < background_iterations {
-                    let closure_id = self.scheduler.lock().unwrap().enqueue(bg_window, priority);
-                    pending_ids.push(closure_id);
+                } else if !hit.covers(background_iterations, required_coverage) {
+                    let job_id = self
+                        .scheduler
+                        .lock()
+                        .unwrap()
+                        .enqueue(bg_window, FocusPriority::UserFocus);
+                    pending_ids.push(job_id);
                 }
             } else {
-                let closure_id = self.scheduler.lock().unwrap().enqueue(bg_window, priority);
-                pending_ids.push(closure_id);
+                let job_id = self
+                    .scheduler
+                    .lock()
+                    .unwrap()
+                    .enqueue(bg_window, FocusPriority::UserFocus);
+                pending_ids.push(job_id);
             }
         }
 
+        let boundary_files: Vec<FileId> = closure.boundary_files.iter().copied().collect();
+        let mut observed_jobs = pending_ids.clone();
+        observed_jobs.extend(warming_ids.iter().cloned());
+        // Record only the depth/coverage actually materialized synchronously;
+        // pending background jobs promote their target depth/coverage once done
+        // (and merge expanded core/boundary files via `drain_completed_hot_regions`).
         self.hot_regions.observe_closure(
             seed_file_id,
             &built_files,
-            &pending_ids,
+            &boundary_files,
+            &observed_jobs,
+            minimal_iterations,
+            foreground_coverage,
             background_iterations,
+            background_target_coverage,
         );
 
         Ok(FocusResult {
@@ -692,6 +1025,7 @@ impl FocusRuntime {
             quality: Some(precision),
             gaps,
             pending_closure_ids: pending_ids,
+            warming_closure_ids: warming_ids,
             pending_extraction_job_ids: closure.pending_extraction_job_ids.clone(),
             closure_id: Some(closure_id),
             seed_symbol_id,
@@ -747,6 +1081,11 @@ impl FocusRuntime {
         self.bootstrap.is_tier0_complete()
     }
 
+    /// Shared lock-free flag indicating Tier 0 (`file_inventory`) completion.
+    pub fn tier0_complete_flag(&self) -> Arc<AtomicBool> {
+        self.bootstrap.tier0_complete_flag()
+    }
+
     /// Check if Tier 1 (symbol hints for hot files) bootstrap is complete.
     pub fn is_tier1_hot_complete(&self) -> bool {
         self.bootstrap.is_tier1_hot_complete()
@@ -772,21 +1111,98 @@ impl FocusRuntime {
         self.scheduler.lock().unwrap().has_pending()
     }
 
-    /// Take files materialized by background jobs since the previous drain.
-    ///
-    /// This is the project-wide refresh feed. It is independent of any single
-    /// query snapshot so both fresh requests and resume replays see completed
-    /// background writes.
-    pub fn take_background_refresh_files(&self) -> Vec<FileId> {
+    /// Merge completed background closure regions from `JobTracker` back into
+    /// `HotRegionTracker`, and promote target depth/coverage for cleanly
+    /// completed jobs.
+    pub fn drain_completed_hot_regions(&mut self) {
+        self.hot_regions
+            .sync_completed_job_targets(&self.job_tracker);
+        for completed in self.job_tracker.take_completed_regions() {
+            self.hot_regions.merge_completed_region(completed);
+        }
+    }
+
+    /// Take files materialized by background jobs since the previous drain,
+    /// also reflowing completed background closures into `HotRegionTracker`.
+    pub fn take_background_refresh_files(&mut self) -> Vec<FileId> {
+        self.drain_completed_hot_regions();
         self.job_tracker.take_refresh_files()
+    }
+
+    /// Submit low-priority, preemptible `Recent` background warming for files
+    /// associated with the active MCP `Investigation`.
+    ///
+    /// Strictly non-blocking: skips if the runtime has not entered Focus mode,
+    /// deduplicates per session, and caps each invocation to a bounded budget.
+    pub fn warm_investigation_files(&mut self, file_ids: &[FileId]) {
+        const MAX_INVESTIGATION_WARM_PER_UPDATE: usize = 4;
+
+        if file_ids.is_empty()
+            || !self.is_started()
+            || self.detect_access_strategy(QueryNeed::Structural) == AccessStrategy::FullCache
+        {
+            return;
+        }
+        if self.ensure_closure_engine().is_err() {
+            return;
+        }
+
+        let mut candidates = Vec::new();
+        for &file_id in file_ids {
+            if candidates.len() >= MAX_INVESTIGATION_WARM_PER_UPDATE {
+                break;
+            }
+            if !self.warmed_investigation_files.insert(file_id) {
+                continue;
+            }
+            if self
+                .hot_regions
+                .boundary_hit_for_file(file_id)
+                .is_some_and(|hit| hit.in_core)
+                && self
+                    .materialize
+                    .structural()
+                    .has_structural_layer(&file_id)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            candidates.push(file_id);
+        }
+
+        if candidates.is_empty() {
+            return;
+        }
+
+        let mut scheduler = self.scheduler.lock().unwrap();
+        for file_id in candidates {
+            let language = self.resolve_language_for_file(&file_id).unwrap_or_default();
+            let window = FocusWindow {
+                seed: FocusSeed::File { file_id, language },
+                strategies: vec![ClosureStrategy::ImportNeighborhood { depth: 1 }],
+                include_roots: Vec::new(),
+                budget: WindowBudget {
+                    max_files: 8,
+                    max_iterations: 0,
+                    ..WindowBudget::background()
+                },
+                language,
+                max_iterations: 0,
+            };
+            scheduler.enqueue(window, FocusPriority::Recent);
+        }
     }
 
     /// Enqueue file-focused background warming without building a foreground closure.
     ///
-    /// Search uses this after its first bounded pass. MCP's outer 18-second gate
-    /// withholds that provisional body while the tracked scheduler work runs,
-    /// then either replays a complete response or returns a ticket.
+    /// Materializes ONLY the explicitly deferred candidate files in bounded
+    /// parallel batches (no `SameDirectory` 100-file sibling fanout and no
+    /// speculative import expansion). MCP's outer 18-second gate withholds the
+    /// provisional body while the tracked scheduler work runs, then either
+    /// replays a complete response or returns a ticket.
     pub fn enqueue_file_focus_warm(&mut self, file_ids: &[FileId]) -> Result<Option<FocusResult>> {
+        const FILE_FOCUS_WARM_BATCH_SIZE: usize = 16;
+
         if file_ids.is_empty()
             || self.detect_access_strategy(QueryNeed::Structural) == AccessStrategy::FullCache
         {
@@ -796,28 +1212,32 @@ impl FocusRuntime {
         self.ensure_closure_engine()?;
         self.ensure_started();
 
-        let mut groups: HashMap<String, Vec<FileId>> = HashMap::new();
-        for file_id in file_ids.iter().filter(|file_id| {
-            !self
-                .materialize
-                .structural()
-                .has_structural_layer(file_id)
-                .unwrap_or(false)
-        }) {
-            let key = self.file_focus_group_key(file_id);
-            groups.entry(key).or_default().push(*file_id);
-        }
+        let mut seen = HashSet::with_capacity(file_ids.len());
+        let mut pending_files: Vec<FileId> = file_ids
+            .iter()
+            .copied()
+            .filter(|file_id| {
+                seen.insert(*file_id)
+                    && !self
+                        .materialize
+                        .structural()
+                        .has_structural_layer(file_id)
+                        .unwrap_or(false)
+            })
+            .collect();
 
-        if groups.is_empty() {
+        if pending_files.is_empty() {
             return Ok(None);
         }
 
-        let mut groups: Vec<_> = groups.into_iter().collect();
-        groups.sort_by(|left, right| left.0.cmp(&right.0));
-        let mut job_ids = Vec::with_capacity(groups.len());
+        pending_files.sort_by_key(FileId::to_hex);
+
+        let mut job_ids =
+            Vec::with_capacity(pending_files.len().div_ceil(FILE_FOCUS_WARM_BATCH_SIZE));
         let mut scheduler = self.scheduler.lock().unwrap();
-        for (group_key, group_files) in groups {
-            if let Some((job_id, seed_file_id)) = self.file_focus_jobs.get(&group_key).cloned() {
+        for chunk in pending_files.chunks(FILE_FOCUS_WARM_BATCH_SIZE) {
+            let batch_key = Self::file_focus_batch_key(chunk);
+            if let Some((job_id, tracked_files)) = self.file_focus_jobs.get(&batch_key).cloned() {
                 let ids = std::slice::from_ref(&job_id);
                 if self.job_tracker.pending_count(ids) > 0
                     || !self.job_tracker.failures_for(ids).is_empty()
@@ -825,37 +1245,43 @@ impl FocusRuntime {
                     job_ids.push(job_id);
                     continue;
                 }
-                let seed_complete = self
-                    .materialize
-                    .structural()
-                    .has_structural_layer(&seed_file_id)
-                    .unwrap_or(false);
-                if !seed_complete {
-                    // The completed window made no progress on its required
-                    // seed. Re-enqueuing the same region would create an
-                    // unbounded ready -> resume -> retry cycle. Reuse the
-                    // terminal job so the caller publishes a bounded gap.
+                let made_progress = tracked_files.iter().any(|fid| {
+                    self.materialize
+                        .structural()
+                        .has_structural_layer(fid)
+                        .unwrap_or(false)
+                });
+                if !made_progress {
+                    // The completed batch made no progress on any of its
+                    // required files. Reuse the terminal job so the caller
+                    // publishes a bounded gap instead of looping forever.
                     job_ids.push(job_id);
                     continue;
                 }
-                self.file_focus_jobs.remove(&group_key);
+                self.file_focus_jobs.remove(&batch_key);
             }
-            let file_id = group_files[0];
-            let language = self.resolve_language_for_file(&file_id).unwrap_or_default();
+
+            let language = self
+                .resolve_language_for_file(&chunk[0])
+                .unwrap_or_default();
             let window = FocusWindow {
-                seed: FocusSeed::File { file_id, language },
-                strategies: vec![
-                    ClosureStrategy::ImportNeighborhood { depth: 1 },
-                    ClosureStrategy::SameDirectory,
-                ],
+                seed: FocusSeed::Files {
+                    file_ids: chunk.to_vec(),
+                    language,
+                },
+                strategies: Vec::new(),
                 include_roots: Vec::new(),
-                budget: WindowBudget::background(),
+                budget: WindowBudget {
+                    max_files: chunk.len(),
+                    max_iterations: 0,
+                    ..WindowBudget::background()
+                },
                 language,
-                max_iterations: 2,
+                max_iterations: 0,
             };
             let job_id = scheduler.enqueue(window, FocusPriority::UserFocus);
             self.file_focus_jobs
-                .insert(group_key, (job_id.clone(), file_id));
+                .insert(batch_key, (job_id.clone(), chunk.to_vec()));
             job_ids.push(job_id);
         }
         drop(scheduler);
@@ -865,6 +1291,7 @@ impl FocusRuntime {
             quality: None,
             gaps: Vec::new(),
             pending_closure_ids: job_ids,
+            warming_closure_ids: Vec::new(),
             pending_extraction_job_ids: Vec::new(),
             closure_id: None,
             seed_symbol_id: None,
@@ -875,29 +1302,12 @@ impl FocusRuntime {
         }))
     }
 
-    fn file_focus_group_key(&self, file_id: &FileId) -> String {
-        let registered_path = self
-            .store
-            .get_file(file_id)
-            .ok()
-            .flatten()
-            .map(|file| file.path);
-        if let Some(path) = registered_path {
-            return Path::new(&path)
-                .parent()
-                .map(|parent| format!("dir:{}", parent.to_string_lossy().replace('\\', "/")))
-                .unwrap_or_else(|| "dir:.".to_string());
+    fn file_focus_batch_key(sorted_files: &[FileId]) -> String {
+        let mut hasher = blake3::Hasher::new();
+        for file_id in sorted_files {
+            hasher.update(file_id.as_bytes());
         }
-
-        // SameDirectory expands from registered `files`. Inventory-only
-        // candidates therefore need their own seed until materialized; grouping
-        // them by directory would silently discard every file but the first.
-        self.store
-            .find_file_inventory_by_id(file_id)
-            .ok()
-            .flatten()
-            .map(|row| format!("inventory:{}", row.path))
-            .unwrap_or_else(|| format!("file:{}", file_id.to_hex()))
+        format!("batch:{}", hasher.finalize().to_hex())
     }
 
     /// Called when a file is structurally ensured — pre-warm its imports
@@ -1061,7 +1471,9 @@ impl FocusRuntime {
             .candidates_for_symbol(symbol_name)
             .context("Failed to locate candidates for symbol")?;
 
-        let seed_file_id = candidates.first().copied();
+        let seed_file_id = self
+            .probe_defining_candidate(symbol_name, &candidates)
+            .or_else(|| candidates.first().copied());
         let language = seed_file_id
             .map(|fid| self.resolve_language_for_file(&fid).unwrap_or_default())
             .unwrap_or_default();
@@ -1074,6 +1486,83 @@ impl FocusRuntime {
         };
 
         Ok((seed, seed_file_id, None, language))
+    }
+
+    /// Confirm which candidate file actually defines `symbol_name` before
+    /// locking `FocusSeed::Symbol` to a single file.
+    ///
+    /// First checks already-indexed symbols in the store; for cold candidates,
+    /// performs a lightweight in-memory `ExtractionMode::Manifest` probe on the
+    /// Top-K ranked candidates so an importer/caller never shadows the true
+    /// defining file.
+    fn probe_defining_candidate(&self, symbol_name: &str, candidates: &[FileId]) -> Option<FileId> {
+        if candidates.len() <= 1 {
+            return candidates.first().copied();
+        }
+        let target_ident = terminal_identifier(symbol_name);
+
+        // Fast path: symbol already exists in Store.
+        if let Ok(existing) = self.store.find_symbols_by_name(target_ident) {
+            for candidate in candidates {
+                if existing.iter().any(|sym| {
+                    sym.file_id == *candidate
+                        && (sym.name == target_ident
+                            || sym.qualified_name == symbol_name
+                            || sym.name == symbol_name)
+                }) {
+                    return Some(*candidate);
+                }
+            }
+        }
+
+        let project_root = self.project_root.as_ref()?;
+        for candidate in candidates.iter().take(SEED_MANIFEST_PROBE_LIMIT) {
+            let rel_path = self
+                .store
+                .get_file(candidate)
+                .ok()
+                .flatten()
+                .map(|f| f.path)
+                .or_else(|| {
+                    self.store
+                        .find_file_inventory_path(candidate)
+                        .ok()
+                        .flatten()
+                });
+            let Some(rel_path) = rel_path else {
+                continue;
+            };
+            let abs_path = project_root.join(&rel_path);
+            let Some(lang) = Language::from_path(Path::new(&rel_path)) else {
+                continue;
+            };
+            let Some(frontend) = extraction::create_frontend(lang) else {
+                continue;
+            };
+            let Ok(source) = workspace::read_source(&abs_path) else {
+                continue;
+            };
+            let Ok(facts) = extraction::extract_file_with_mode(
+                &frontend,
+                *candidate,
+                Path::new(&rel_path),
+                &source.text,
+                &source.file_hash,
+                extraction::ExtractionMode::Manifest,
+                &(),
+            ) else {
+                continue;
+            };
+            if facts.symbols.iter().any(|sym| {
+                sym.name == target_ident
+                    || sym.qualified_name == symbol_name
+                    || sym.name == symbol_name
+            }) {
+                return Some(*candidate);
+            }
+        }
+
+        None
     }
 
     /// Ensure the closure engine is initialized.
@@ -1096,13 +1585,25 @@ impl FocusRuntime {
         Ok(())
     }
 
-    /// Resolve the language for a file by looking it up in the store.
+    /// Resolve the language for a file by looking it up in `files` or `file_inventory`.
     fn resolve_language_for_file(&self, file_id: &FileId) -> Option<Language> {
-        self.store
+        if let Some(lang) = self
+            .store
             .get_file(file_id)
             .ok()
             .flatten()
             .map(|fi| fi.language)
+        {
+            return Some(lang);
+        }
+        self.store
+            .find_file_inventory_by_id(file_id)
+            .ok()
+            .flatten()
+            .and_then(|row| {
+                Language::from_str(&row.language)
+                    .or_else(|| Language::from_path(Path::new(&row.path)))
+            })
     }
 }
 

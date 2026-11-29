@@ -62,9 +62,19 @@ impl GraphEngine {
         }
     }
 
+    /// Build from an already-`Arc`-wrapped snapshot (used for zero-copy CoW refreshes).
+    pub fn from_arc_snapshot(snapshot: Arc<GraphSnapshot>) -> Self {
+        Self { snapshot }
+    }
+
     /// Access the underlying snapshot.
     pub fn snapshot(&self) -> &GraphSnapshot {
         &self.snapshot
+    }
+
+    /// Clone the `Arc<GraphSnapshot>` handle for CoW (`Arc::make_mut`) updates.
+    pub fn snapshot_arc(&self) -> Arc<GraphSnapshot> {
+        Arc::clone(&self.snapshot)
     }
 
     // ── basic lookups ────────────────────────────────────────────────────

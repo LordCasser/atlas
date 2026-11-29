@@ -3,8 +3,66 @@
 ## Test Environment
 
 - **Machine**: Apple Silicon (aarch64), macOS
-- **Atlas build**: `cargo build --release -p atlas-cli`
-- **Date**: 2026-05-23 (Baselines 1-2), 2026-06-10 (Baseline 3), 2026-06-11 (Baseline 4), 2026-06-12 (Baseline 5), 2026-06-18 (Baseline 6), 2026-06-22 (Baseline 7), 2026-07-08 (Baseline 8)
+- **Atlas build**: `cargo build --release -p atlas-cli --features mcp`
+- **Date**: 2026-05-23 (Baselines 1-2), 2026-06-10 (Baseline 3), 2026-06-11 (Baseline 4), 2026-06-12 (Baseline 5), 2026-06-18 (Baseline 6), 2026-06-22 (Baseline 7), 2026-07-08 (Baseline 8), 2026-11-29 (Baselines 9-10)
+
+## Baseline 10: Linux 7.1.0 Kernel (64,405 Files) Cold-Repo Zero-`PATH` MCP Benchmark
+
+- **Repository**: real Linux 7.1.0 ("Baby Opossum Posse") kernel tree (**64,405** supported source files; **no pre-existing `.atlas/` database**).
+- **Build & Environment**: `cargo build --release -p atlas-cli --features mcp`, spawned as `./target/release/atlas mcp` with **`PATH=""`** (zero `rg`, `git`, or `kill` binaries).
+- **Machine**: Apple M4 Pro, macOS 27.2.1 (arm64).
+
+### Cold-Start & Warm Re-Open MCP Stdio Latency (`PATH=""`, Schema V6)
+
+| Query / Operation | Cold Start | Warm Re-Open | Result & Coverage | `retry_after_ms` |
+|---|---:|---:|---|---|
+| `project(open)` (64,405 files) | **6.6 ms** | **3.6 ms** | Immediate activate + non-blocking Tier 0/1 bootstrap (`LazyReadPool`, 0 eager read FDs) | `null` |
+| `search` (`scope="io_uring"`, `io_submit_sqes`) | **50.8 ms** | **1.7 ms** | `complete`, `total = 1`, `symbol_ref` populated, zero stale warnings (in-memory slice hit: **1.3 ms**) | `null` |
+| `search` (`scope="net/core"`, `__alloc_skb`) | — | **1.4 ms** | `complete`, `total = 1` | `null` |
+| `search` (`scope="."`, whole 64k kernel: `io_submit_sqes`) | **99.4 ms** | **105.3 ms** | `partial` (`39 oversized file(s) (>4 MiB) skipped`), `total = 1` | `null` |
+| `search` (`scope="."`, whole 64k kernel: `__alloc_skb`) | **265.9 ms** | — | `partial` (`39 oversized file(s) (>4 MiB) skipped`), `total = 1` | `null` |
+| `search` (`scope="."`, whole 64k kernel miss, populate → cache hit) | **70.7 ms** | **103.2 ms → 68.3 ms** | `InventoryScanCache` + `CompiledBloomProbe` (down from 110.1 ms), `total = 0` | `null` |
+| `symbol(file_path, line)` (cold 7,000-line `mm/slub.c:6699`) | **641.5 ms** | — | Cold on-demand file resolution + position lookup → `kfree` | `null` |
+| `trace(kind="point")` (cold `mm/page_alloc.c:5283`) | **95.5 ms** | — | Cold on-demand file resolution, `ok = true`, zero diagnostics | `null` |
+| `file_dependencies` (cold `io_uring/rsrc.c`) | **0.2 ms** | — | Cold on-demand file resolution + async warming | `null` |
+| `calls(outgoing, 1-hop)` (`io_submit_sqes`, `symbol_ref`) | **10.2 ms** | **10.4 ms** | `callees = 10` (Store 1-hop fast path + batched `find_symbols_by_ids`) | `null` |
+| `calls(incoming)` (`io_submit_sqes`, zero `rg`) | **1,648.9 ms** | **127.9 ms** | `callers = 2` (`bpf_io_uring_submit_sqes`, `__io_sq_thread`) | `null` |
+| `explore` #1 → repeat #2 (`io_submit_sqes`) | **946.4 ms → 11.5 ms** | **209.1 ms → 11.9 ms** | `HotRegionTracker` hit reuse (**82x–100x** speedup on repeat) | `null` |
+| `lifecycle` (`io_submit_sqes`, `symbol_ref`, `field=req`) | **95.6 ms** | — | Structured `SymbolSelector` round-trip from `search` + seed-only dataflow | `null` |
+| `lifecycle` (`mm/slub.c:kfree`, `SymbolSelector`, `field=object`) | — | **241.8 ms** | Function-level `LazyDataflow` pruning + seed-only closure | `null` |
+| Graceful MCP shutdown | **18.9 ms** | **18.9 ms** | Immediate `Condvar` + `shutdown_cancel` exit | — |
+
+- **Background Bootstrap & Footprint**: Within ~3s of cold `project(open)`, Tier 0 discovered all **64,405** files and Tier 1 backfilled **64,366 / 64,405** persisted `TokenBloom` filters (the remaining 39 are 4–24 MiB auto-generated AMD GPU register headers in `drivers/gpu/drm/amd/include/asic_reg/*_sh_mask.h`, now explicitly reported in `coverage.reason` / `gaps` as skipped by the 4 MiB cap). Resulting DB size is **51.12 MiB** (vs multi-GB full kernel index), and `focus_materialize_e2e` (54 parallel DB tests) now passes cleanly under macOS's default `ulimit -n = 256` thanks to `LazyReadPool`.
+
+## Baseline 9: Cold-Repo Focus MCP Zero-External-CLI Release Benchmark
+
+- **Repository**: clean temporary copy from `git archive HEAD` of Atlas at `b5740ec1` (717 total files; 443 supported source files across 14 languages; **no pre-existing `.atlas/` database**).
+- **Build & Environment**: `cargo build --release -p atlas-cli --features mcp`, spawned as `./target/release/atlas mcp` with **`PATH=""`** (zero `rg`, `git`, or `kill` binaries available).
+- **Machine**: Apple M4 Pro, macOS 27.2.1 (arm64).
+
+### Cold-Repo MCP Stdio Latency (`PATH=""`, Schema V6)
+
+| Query / Operation | Wall Time | Result & Coverage | `retry_after_ms` |
+|---|---|---|---|
+| `project(open)` (cold) | **13.2 ms** | Activates DB + async Tier 0/1 bootstrap | `null` |
+| `search` #1 (cold scoped: `HotRegionTracker`) | **31.6 ms** | `coverage.state = complete`, `total = 1` | `null` |
+| `search` #2 (cold whole-repo: `FocusScheduler`, 443 files) | **20.2 ms** | `coverage.state = complete`, `total = 1` | `null` |
+| `search` #3 (whole-repo miss: `NonExistentZzz999`) | **1.6 ms** | `coverage.state = complete`, `total = 0` (`TokenBloom` rejection) | `null` |
+| `symbol(detail, includeCode=true)` (`HotRegionTracker`) | **5.4 ms** | Complete source + detail | `null` |
+| `calls(outgoing, 1-hop)` (`FocusRuntime::prepare`) | **100.1 ms** | 12 callees (cold seed + 1-hop Store fast path) | `null` |
+| `calls(outgoing, 1-hop)` (`build_closure`, warm) | **6.6 ms** | 10 callees (Store fast path) | `null` |
+| `calls(incoming)` (cold fn `build_closure`, fresh repo) | **342.2 ms** | 20 callers (pure-Rust `TokenBloom` + SIMD scan, zero `rg`) | `null` |
+| `calls(incoming)` (cold fn `discover_files`, fresh repo) | **226.6 ms** | 5 callers (pure-Rust `TokenBloom` + SIMD scan, zero `rg`) | `null` |
+| `explore` (`HotRegionTracker`) | **11.4 ms** | Dossier assembled | `null` |
+| `trace(kind="point")` (`focus/runtime.rs`) | **2.5 ms** | Single-file foreground complete | `null` |
+| `search` #4 (warm repeat: `FocusScheduler`) | **1.8 ms** | `coverage.state = complete`, `total = 1` | `null` |
+| `search` #5 (post-bloom whole-repo miss) | **1.7 ms** | `coverage.state = complete`, `total = 0` | `null` |
+| `search` #6 (post-bloom cold symbol: `ClosurePlanner`) | **83.8 ms** | `coverage.state = complete`, `total = 1` | `null` |
+
+### Resulting Cold-Focus DB Footprint & Zero-`PATH` Full Index Smoke
+
+- **After cold MCP workflow**: Schema **V6**, `file_inventory = 443` (**443/443 `token_bloom` backfilled in <1s** in background), only **9** materialized files in `files`, DB size **1.95 MiB**.
+- **Full structural self-index (`PATH=""`, same 443-file snapshot)**: `real 5.86s` (`Scanning files: 0.0s`, `Parsing: 1.9s`, `Storing: 1.7s`, `Resolving: 0.9s`, `Graph build: 0.4s`; 22,446 symbols, 108,743 edges).
 
 ## Baseline 8: Atlas self-index release smoke
 

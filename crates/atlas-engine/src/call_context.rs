@@ -322,12 +322,12 @@ impl Investigation<'_> {
             return Err("source exceeds the 8 MiB file or 32 MiB investigation read limit; read a smaller source range separately".into());
         }
         let stamp = session::SourceStamp::new(&metadata);
-        if let Some(reusable) = &mut self.reusable {
-            if let Some(parsed) = reusable.get(id, &stamp) {
-                self.admitted_bytes += parsed.source.len();
-                tracing::debug!(target: "atlas_context_work", event = "source_reuse", path = %file.path, bytes = parsed.source.len());
-                return Ok(parsed);
-            }
+        if let Some(reusable) = &mut self.reusable
+            && let Some(parsed) = reusable.get(id, &stamp)
+        {
+            self.admitted_bytes += parsed.source.len();
+            tracing::debug!(target: "atlas_context_work", event = "source_reuse", path = %file.path, bytes = parsed.source.len());
+            return Ok(parsed);
         }
         self.result.files_read += 1;
         tracing::debug!(target: "atlas_context_work", event = "source_open", path = %file.path);

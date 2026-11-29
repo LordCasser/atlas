@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use atlas_engine::FocusMaterialize;
@@ -42,6 +43,9 @@ pub struct QueryRuntime {
     /// so handler source never takes `focus_runtime.lock()` directly (DEBT-8
     /// handler purity). The field is still reachable from within this module.
     focus_runtime: Mutex<FocusRuntime>,
+    /// Lock-free handle to `BootstrapManager::tier0_complete` so concurrent
+    /// readers (e.g. `search`) never block behind `FocusRuntime::prepare()`.
+    tier0_complete: Arc<AtomicBool>,
     pub cache: CacheState,
     pub lazy_refresh_queue: Arc<LazyRefreshQueue>,
     store: Arc<Store>,
@@ -60,9 +64,12 @@ impl QueryRuntime {
             last_signature_check: Mutex::new(std::time::Instant::now()),
             cached_repo_cache: RwLock::new(None),
         };
-        let focus_runtime = Mutex::new(FocusRuntime::new(store.clone(), project_root, materialize));
+        let runtime = FocusRuntime::new(store.clone(), project_root, materialize);
+        let tier0_complete = runtime.tier0_complete_flag();
+        let focus_runtime = Mutex::new(runtime);
         Self {
             focus_runtime,
+            tier0_complete,
             cache,
             lazy_refresh_queue,
             store,
@@ -84,7 +91,7 @@ impl QueryRuntime {
         store: &Store,
         include_roots: Vec<IncludeRoot>,
     ) -> (Option<FocusResult>, Vec<String>) {
-        // 1. QueryNeed-aware repo-cache check.
+        // 1. QueryNeed-aware repo-cache check (lock-free fast path).
         if self
             .cache
             .has_repo_cache_for(store, intent.required_analysis())
@@ -92,26 +99,18 @@ impl QueryRuntime {
             return (None, vec![]);
         }
 
-        // 2. Detect index mode (unlocks after check)
-        let mode = self.detect_access_strategy(intent.required_analysis());
-        if mode == AccessStrategy::FullCache {
+        // 2. Acquire FocusRuntime ONCE for strategy check + synchronous prepare.
+        let mut runtime = self.focus_runtime.lock().unwrap();
+        if runtime.detect_access_strategy(intent.required_analysis()) == AccessStrategy::FullCache {
             return (None, vec![]);
         }
-
-        // 3. Lock FocusRuntime and prepare.
-        //
-        // The Mutex is held across the synchronous closure build so foreground
-        // focus writes for one project remain ordered. Async handlers run this
-        // blocking work on dedicated worker threads; unrelated store and graph
-        // queries do not acquire this lock.
-        //
-        let mut runtime = self.focus_runtime.lock().unwrap();
         match runtime.prepare(intent, include_roots) {
             Ok(result) => (Some(result), vec![]),
             Err(e) => (None, vec![format!("Focus preparation failed: {e}")]),
         }
     }
 
+    #[cfg(test)]
     pub fn detect_access_strategy(&self, need: QueryNeed) -> AccessStrategy {
         self.focus_runtime
             .lock()
@@ -135,14 +134,27 @@ impl QueryRuntime {
             .enqueue_file_focus_warm(file_ids)
     }
 
+    /// Enqueue low-priority, preemptible background warming for files related
+    /// to the active `Investigation` session. Uses `try_lock` so speculative
+    /// warming never blocks a concurrent foreground MCP request.
+    pub fn warm_investigation_files(&self, file_ids: &[FileId]) {
+        if file_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut runtime) = self.focus_runtime.try_lock() {
+            runtime.warm_investigation_files(file_ids);
+        }
+    }
+
     /// Start Focus bootstrap without waiting for project-wide discovery.
     pub fn ensure_focus_started(&self) {
         self.focus_runtime.lock().unwrap().ensure_started();
     }
 
-    /// Whether background Tier 0 has discovered the complete project inventory.
+    /// Whether background Tier 0 has discovered the complete project inventory
+    /// (lock-free atomic read).
     pub fn is_tier0_complete(&self) -> bool {
-        self.focus_runtime.lock().unwrap().is_tier0_complete()
+        self.tier0_complete.load(Ordering::Acquire)
     }
 
     /// Whether the Focus runtime's materialize has a structural rebuilder.

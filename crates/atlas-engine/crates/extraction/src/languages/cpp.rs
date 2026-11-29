@@ -1045,10 +1045,10 @@ fn cpp_declarator_binding_kind(mut node: tree_sitter::Node<'_>) -> Option<Bindin
                     .any(|node| node.kind() == "function_definition") => {}
             _ => return None,
         }
-        if let Some(declarator) = parent.child_by_field_name("declarator") {
-            if declarator.id() != node.id() {
-                return None;
-            }
+        if let Some(declarator) = parent.child_by_field_name("declarator")
+            && declarator.id() != node.id()
+        {
+            return None;
         }
         node = parent;
     }

@@ -141,42 +141,54 @@ impl GraphState {
             return Ok(());
         }
 
-        let old_graph = match self.search.lock().ok() {
-            Some(g) if g.is_some() => g.as_ref().unwrap().graph_snapshot(),
-            _ => {
-                let current = store.index_signature().unwrap_or_default();
-                if current != *self.last_graph_signature.lock().unwrap() {
-                    tracing::info!(
-                        "Index signature changed, refreshing graph (no existing snapshot)"
-                    );
-                    let graph = Arc::new(GraphEngine::from_store(store, 0.3)?);
-                    self.swap_graph(store, graph);
-                }
-                return Ok(());
-            }
-        };
+        // Load ONLY file paths for `file_ids` (no full `list_files()` scan).
         let file_paths: std::collections::HashMap<FileId, String> = store
-            .list_files()
+            .find_files_by_ids(file_ids)
             .unwrap_or_default()
             .into_iter()
-            .map(|f| (f.file_id, f.path))
+            .map(|(fid, info)| (fid, info.path))
             .collect();
 
-        let old_snap = old_graph.snapshot();
-        let mut new_snapshot = old_snap.clone();
-        new_snapshot.replace_files_in_place(store, file_ids, 0.3, &file_paths)?;
+        // Lock both engines in canonical order (search → context), extract the
+        // `Arc<GraphSnapshot>`, and swap a lightweight empty placeholder into
+        // both slots so `Arc::strong_count` drops to 1 whenever no concurrent
+        // query holds a read handle. `Arc::make_mut` then mutates the snapshot
+        // in-place with ZERO deep copy (and safely falls back to CoW if a
+        // concurrent reader still holds the previous snapshot).
+        let mut search_guard = self.search.lock().unwrap_or_else(|e| e.into_inner());
+        let mut context_guard = self.context.lock().unwrap_or_else(|e| e.into_inner());
 
-        let new_graph = Arc::new(GraphEngine::from_snapshot(new_snapshot));
-        if let Ok(mut g) = self.search.lock()
-            && let Some(ref mut s) = *g
-        {
-            s.refresh_graph(Arc::clone(&new_graph));
+        let Some(search_engine) = search_guard.as_mut() else {
+            drop(context_guard);
+            drop(search_guard);
+            let current = store.index_signature().unwrap_or_default();
+            if current != *self.last_graph_signature.lock().unwrap() {
+                tracing::info!("Index signature changed, refreshing graph (no existing snapshot)");
+                let graph = Arc::new(GraphEngine::from_store(store, 0.3)?);
+                self.swap_graph(store, graph);
+            }
+            return Ok(());
+        };
+
+        let mut snap_arc = search_engine.graph_snapshot().snapshot_arc();
+        let placeholder = Arc::new(GraphEngine::empty());
+        search_engine.refresh_graph(Arc::clone(&placeholder));
+        if let Some(ref mut ctx) = *context_guard {
+            ctx.refresh_graph(placeholder);
         }
-        if let Ok(mut g) = self.context.lock()
-            && let Some(ref mut c) = *g
-        {
-            c.refresh_graph(new_graph);
+
+        let update_res =
+            Arc::make_mut(&mut snap_arc).replace_files_in_place(store, file_ids, 0.3, &file_paths);
+
+        let updated_graph = Arc::new(GraphEngine::from_arc_snapshot(snap_arc));
+        search_engine.refresh_graph(Arc::clone(&updated_graph));
+        if let Some(ref mut ctx) = *context_guard {
+            ctx.refresh_graph(updated_graph);
         }
+        drop(context_guard);
+        drop(search_guard);
+
+        update_res?;
         *self.last_graph_signature.lock().unwrap() = store.index_signature().unwrap_or_default();
         Ok(())
     }
@@ -227,5 +239,114 @@ impl GraphProvider for GraphState {
         include_file_peers: bool,
     ) -> Option<Result<ContextView, anyhow::Error>> {
         self.with_context(|c| c.build_context_for_symbol(sid, include_file_peers))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atlas_engine::{
+        FileInfo, Language, ParseStatus, SymbolDef, SymbolId, SymbolKind, TextRange,
+    };
+
+    fn seed_file_with_symbol(store: &Store, path: &str, name: &str) -> FileId {
+        let fid = FileId::generate(path);
+        store
+            .upsert_file(&FileInfo {
+                file_id: fid,
+                path: path.to_string(),
+                language: Language::TypeScript,
+                content_hash: format!("hash_{name}"),
+                status: ParseStatus::Success,
+            })
+            .unwrap();
+        let sid = SymbolId::generate(&fid, "ts", name, "function", None);
+        store
+            .insert_symbols(&[SymbolDef {
+                id: sid,
+                kind: SymbolKind::Function,
+                name: name.to_string(),
+                qualified_name: name.to_string(),
+                symbol_path: vec![name.to_string()],
+                file_id: fid,
+                language: Language::TypeScript,
+                range: TextRange::default(),
+                name_range: TextRange::default(),
+                signature: Some("()".into()),
+                visibility: None,
+                exported: true,
+                static_: false,
+                async_: false,
+                container: None,
+                scope_id: None,
+                package_name: None,
+                namespace_path: vec![],
+                layer: "structural".into(),
+            }])
+            .unwrap();
+        fid
+    }
+
+    #[test]
+    fn refresh_graph_for_files_zero_copy_without_readers_and_cow_with_reader() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.init_schema().unwrap();
+        let f1 = seed_file_with_symbol(&store, "src/one.ts", "fnOne");
+
+        let state = GraphState {
+            search: Mutex::new(None),
+            context: Mutex::new(None),
+            graph_initialized: AtomicBool::new(false),
+            last_graph_signature: Mutex::new(String::new()),
+            pending_graph_rebuild: Arc::new(Mutex::new(None)),
+        };
+        let extractor = SourceExtractor::new(store.clone(), std::path::PathBuf::from("."));
+        state
+            .ensure_initialized(&store, &extractor, Path::new("."))
+            .unwrap();
+        assert_eq!(state.symbol_count(), 1);
+
+        // 1. No external reader holds an Arc<GraphEngine>: Arc::make_mut
+        //    mutates the GraphSnapshot IN-PLACE (identical heap address!).
+        let ptr_before = {
+            let g = state.graph_snapshot().unwrap();
+            Arc::as_ptr(&g.snapshot_arc())
+        };
+        let f2 = seed_file_with_symbol(&store, "src/two.ts", "fnTwo");
+        state.refresh_graph_for_files(&store, &[f2]).unwrap();
+        let ptr_after_in_place = {
+            let g = state.graph_snapshot().unwrap();
+            Arc::as_ptr(&g.snapshot_arc())
+        };
+        assert_eq!(
+            ptr_before, ptr_after_in_place,
+            "refresh without external readers must mutate GraphSnapshot in-place with zero deep clone"
+        );
+        assert_eq!(state.symbol_count(), 2);
+
+        // 2. External reader holds a live Arc<GraphEngine>: Arc::make_mut
+        //    transparently performs CoW without disturbing the reader's view.
+        let held_reader = state.graph_snapshot().unwrap();
+        let reader_ptr = Arc::as_ptr(&held_reader.snapshot_arc());
+        assert_eq!(held_reader.node_count(), 2);
+
+        let f3 = seed_file_with_symbol(&store, "src/three.ts", "fnThree");
+        state.refresh_graph_for_files(&store, &[f3]).unwrap();
+
+        let ptr_after_cow = {
+            let g = state.graph_snapshot().unwrap();
+            Arc::as_ptr(&g.snapshot_arc())
+        };
+        assert_ne!(
+            reader_ptr, ptr_after_cow,
+            "refresh with an active concurrent reader must CoW to a new snapshot"
+        );
+        assert_eq!(
+            held_reader.node_count(),
+            2,
+            "concurrent reader snapshot must remain immutable"
+        );
+        assert_eq!(state.symbol_count(), 3);
+        let _ = f1;
     }
 }

@@ -248,11 +248,6 @@ fn known_gap_record(gap: &atlas_engine::structs::KnownGap) -> analysis_envelope:
             "high_fanout_name",
             format!("Name resolution has {candidates} candidates."),
         ),
-        KnownGap::SymbolHintsIncomplete { name, coverage_pct } => (
-            name.clone(),
-            "symbol_hints_incomplete",
-            format!("Symbol hint coverage is {coverage_pct}%."),
-        ),
         KnownGap::VisibilityHidden { symbol, reason } => (
             symbol.clone(),
             "visibility_hidden",
@@ -604,6 +599,46 @@ impl ToolRouter {
         .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
     }
 
+    /// Wait via `JobTracker`'s `Condvar` until tracked closure jobs finish or
+    /// `deadline` elapses. For raw `extraction_jobs` (which live in SQLite),
+    /// polls with a bounded 15ms micro-slice until the deadline.
+    fn wait_for_query_progress(&self, query_id: &str, deadline: Instant) {
+        let wait_target = {
+            let project = self.project();
+            let snapshots = project
+                .job_runtime
+                .query_snapshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            snapshots.get(query_id).and_then(|snapshot| {
+                let result = snapshot.focus_result.as_ref()?;
+                let tracker = result.job_tracker.as_ref().map(Arc::clone);
+                Some((
+                    tracker,
+                    result.pending_closure_ids.clone(),
+                    !result.pending_extraction_job_ids.is_empty(),
+                ))
+            })
+        };
+
+        match wait_target {
+            Some((Some(tracker), closure_ids, has_raw_extraction_jobs))
+                if !closure_ids.is_empty() =>
+            {
+                let cap = if has_raw_extraction_jobs {
+                    deadline.min(Instant::now() + Duration::from_millis(15))
+                } else {
+                    deadline
+                };
+                let _ = tracker.wait_until_done_or_deadline(&closure_ids, cap);
+            }
+            _ => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(15)));
+            }
+        }
+    }
+
     /// Wait within the single interactive deadline and replay the existing
     /// query snapshot when tracked Focus work finishes. If the deadline wins,
     /// publish only a resumable ticket—never the handler's provisional data.
@@ -664,8 +699,7 @@ impl ToolRouter {
                     is_error = resumed.1;
                 }
                 Some(_) => {
-                    let remaining = deadline.saturating_duration_since(now);
-                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                    self.wait_for_query_progress(&query_id, deadline);
                 }
                 None => {
                     return (
@@ -1157,7 +1191,9 @@ impl ToolRouter {
         // Graph-backed tools need the graph snapshot initialized and
         // refreshed before dispatch.  Doing this inside call_tool() means the
         // contract itself determines what resources are needed.
-        if matches!(&contract, ToolContract::SemanticGraphQuery(_)) {
+        if matches!(&contract, ToolContract::SemanticGraphQuery(_))
+            && !self.can_use_store_one_hop_calls(name, arguments)
+        {
             if let Err(e) = self.ensure_graph_initialized() {
                 return CallToolResult {
                     content: vec![ContentBlock::text(format!(
@@ -1417,9 +1453,55 @@ impl ToolRouter {
         self.project().job_runtime.store_snapshot(snapshot);
     }
 
-    /// Update or create investigation based on a tool call focus.
+    /// True when a Focus-mode 1-hop `calls(outgoing|incoming)` request can read
+    /// indexed SQLite `symbol_edges` directly without initializing the full
+    /// in-memory `GraphSnapshot`.
+    fn can_use_store_one_hop_calls(&self, name: &str, args: &Value) -> bool {
+        if name != "calls" {
+            return false;
+        }
+        if !matches!(
+            graph::resolve_calls_dispatch(args),
+            CallsDispatch::Callers | CallsDispatch::Callees
+        ) {
+            return false;
+        }
+        let project = self.project();
+        !project.graph_runtime.provider().is_initialized()
+            && !project
+                .query_runtime
+                .has_repo_cache_for(&project.store, atlas_engine::QueryNeed::CallGraph)
+    }
+
+    /// Update or create investigation based on a tool call focus, and submit
+    /// related files to the low-priority, preemptible `Recent` background
+    /// warming lane when Focus mode is active.
     pub(crate) fn update_investigation(&self, focus: atlas_engine::InvestigationFocus) {
-        self.project().job_runtime.update_investigation(focus);
+        let project = self.project();
+        let focus_file_id = match &focus {
+            atlas_engine::InvestigationFocus::Position { file_id, .. } => Some(*file_id),
+            atlas_engine::InvestigationFocus::Symbol(sid)
+            | atlas_engine::InvestigationFocus::Field {
+                struct_sym: sid, ..
+            } => project.store.find_symbol_file(sid).ok().flatten(),
+        };
+        project.job_runtime.update_investigation(focus);
+        let mut warm_files = Vec::new();
+        if let Some(fid) = focus_file_id {
+            warm_files.push(fid);
+        }
+        if let Ok(state) = project.job_runtime.investigation_state.lock()
+            && let Some(ref active) = state.active_investigation
+        {
+            for &fid in &active.related_files {
+                if !warm_files.contains(&fid) {
+                    warm_files.push(fid);
+                }
+            }
+        }
+        if !warm_files.is_empty() {
+            project.query_runtime.warm_investigation_files(&warm_files);
+        }
     }
 }
 
@@ -1481,23 +1563,46 @@ fn log_include_roots_warnings(warnings: &[String]) {
     }
 }
 
-/// Render a graph node as a JSON object.
-///
-/// Requires a [`StoreQueryRuntime`] to resolve `file_id → path`.
-pub(crate) fn node_json(
+/// Render a batch of graph nodes as JSON objects using a single batched SQLite
+/// lookup for symbol signatures instead of N individual queries.
+pub(crate) fn batch_node_json(
+    store_query: &crate::tools::runtime::store_query_runtime::StoreQueryRuntime,
+    snap: &atlas_engine::GraphSnapshot,
+    items: &[(atlas_engine::NodeIx, Option<&str>)],
+) -> Vec<Value> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let ids: Vec<atlas_engine::SymbolId> = items
+        .iter()
+        .map(|(ix, _)| snap.node(*ix).symbol_id)
+        .collect();
+    let mut signatures: std::collections::HashMap<atlas_engine::SymbolId, Option<String>> =
+        store_query
+            .store
+            .find_symbols_by_ids(&ids)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|sym| (sym.id, sym.signature))
+            .collect();
+    items
+        .iter()
+        .map(|(ix, edge_kind)| {
+            let sid = snap.node(*ix).symbol_id;
+            let sig = signatures.remove(&sid).flatten();
+            node_json_with_signature(store_query, snap, *ix, *edge_kind, sig)
+        })
+        .collect()
+}
+
+fn node_json_with_signature(
     store_query: &crate::tools::runtime::store_query_runtime::StoreQueryRuntime,
     snap: &atlas_engine::GraphSnapshot,
     ix: atlas_engine::NodeIx,
     edge_kind: Option<&str>,
+    signature: Option<String>,
 ) -> Value {
     let n = snap.node(ix);
-    // signature from store by symbol_id (not GraphSnapshot NodeSummary — keeps graph lean).
-    let signature = store_query
-        .store
-        .find_symbol_by_id(&n.symbol_id)
-        .ok()
-        .flatten()
-        .and_then(|s| s.signature);
     let mut obj = json!({
         "name": n.name,
         "qualified_name": n.qualified_name,

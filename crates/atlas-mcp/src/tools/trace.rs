@@ -22,7 +22,7 @@ impl ToolRouter {
         args: &serde_json::Value,
     ) -> (String, bool) {
         let file_hex = get_str_opt(args, "file_id");
-        let file_path = get_str_opt(args, "file_path");
+        let file_path = get_str_opt(args, "file_path").or_else(|| get_str_opt(args, "file"));
         let line = get_u64(args, "line");
         let column = get_u64(args, "column");
 
@@ -48,20 +48,27 @@ impl ToolRouter {
             match resolve_file_id(&active.store, &active.root, file_hex, file_path) {
                 Ok(Some(fid)) => fid,
                 Ok(None) => {
-                    let msg = if file_hex.is_some() || file_path.is_some() {
-                        if active.store.count_files().unwrap_or(0) == 0 {
-                            "No project facts have been materialized yet. Provide a project-relative file_path so focus can extract the local file, or run CLI `atlas index` outside MCP to prebuild a project-wide cache."
-                        } else {
-                            "File not found in the active project facts. Check that the file_id or file_path is correct and belongs to the opened project."
-                        }
+                    if let Some(fid) =
+                        file_path.and_then(|fp| self.resolve_or_register_project_file_id(fp))
+                    {
+                        fid
                     } else {
-                        "Missing file_id or file_path"
-                    };
-                    let resp: TraceQueryResponse<()> = TraceQueryResponse::err("trace_point", msg);
-                    return (
-                        serde_json::to_string(&resp).unwrap_or_else(|e| e.to_string()),
-                        true,
-                    );
+                        let msg = if file_hex.is_some() || file_path.is_some() {
+                            if active.store.count_files().unwrap_or(0) == 0 {
+                                "No project facts have been materialized yet. Provide a project-relative file_path so focus can extract the local file, or run CLI `atlas index` outside MCP to prebuild a project-wide cache."
+                            } else {
+                                "File not found in the active project facts. Check that the file_id or file_path is correct and belongs to the opened project."
+                            }
+                        } else {
+                            "Missing file_id or file_path"
+                        };
+                        let resp: TraceQueryResponse<()> =
+                            TraceQueryResponse::err("trace_point", msg);
+                        return (
+                            serde_json::to_string(&resp).unwrap_or_else(|e| e.to_string()),
+                            true,
+                        );
+                    }
                 }
                 Err(e) => {
                     let mut err_msg = format!("Error resolving file: {e}");
@@ -137,7 +144,7 @@ impl ToolRouter {
 
     pub(crate) fn handle_trace_variable(&self, args: &serde_json::Value) -> (String, bool) {
         let file_hex = get_str_opt(args, "file_id");
-        let file_path = get_str_opt(args, "file_path");
+        let file_path = get_str_opt(args, "file_path").or_else(|| get_str_opt(args, "file"));
         let line = get_u64(args, "line");
         let column = get_u64(args, "column");
         let max_depth = bounded_usize_arg(args, "max_depth", 30, 100);
@@ -164,21 +171,27 @@ impl ToolRouter {
             match resolve_file_id(&active.store, &active.root, file_hex, file_path) {
                 Ok(Some(fid)) => fid,
                 Ok(None) => {
-                    let msg = if file_hex.is_some() || file_path.is_some() {
-                        if active.store.count_files().unwrap_or(0) == 0 {
-                            "No project facts have been materialized yet. Provide a project-relative file_path so focus can extract the local file, or run CLI `atlas index` outside MCP to prebuild a project-wide cache."
-                        } else {
-                            "File not found in the active project facts. Check that the file_id or file_path is correct and belongs to the opened project."
-                        }
+                    if let Some(fid) =
+                        file_path.and_then(|fp| self.resolve_or_register_project_file_id(fp))
+                    {
+                        fid
                     } else {
-                        "Missing file_id or file_path"
-                    };
-                    let resp: TraceQueryResponse<()> =
-                        TraceQueryResponse::err("trace_variable", msg);
-                    return (
-                        serde_json::to_string(&resp).unwrap_or_else(|e| e.to_string()),
-                        true,
-                    );
+                        let msg = if file_hex.is_some() || file_path.is_some() {
+                            if active.store.count_files().unwrap_or(0) == 0 {
+                                "No project facts have been materialized yet. Provide a project-relative file_path so focus can extract the local file, or run CLI `atlas index` outside MCP to prebuild a project-wide cache."
+                            } else {
+                                "File not found in the active project facts. Check that the file_id or file_path is correct and belongs to the opened project."
+                            }
+                        } else {
+                            "Missing file_id or file_path"
+                        };
+                        let resp: TraceQueryResponse<()> =
+                            TraceQueryResponse::err("trace_variable", msg);
+                        return (
+                            serde_json::to_string(&resp).unwrap_or_else(|e| e.to_string()),
+                            true,
+                        );
+                    }
                 }
                 Err(e) => {
                     let mut err_msg = format!("Error resolving file: {e}");

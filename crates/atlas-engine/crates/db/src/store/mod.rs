@@ -28,7 +28,8 @@
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use types::*;
 
@@ -60,7 +61,6 @@ pub use lifecycle::{
 mod scopes;
 mod stats;
 pub mod summary;
-pub mod symbol_hints;
 mod symbols;
 
 // ---------------------------------------------------------------------------
@@ -115,64 +115,198 @@ fn read_slot_hint() -> usize {
     })
 }
 
-/// Read-only query interface backed by a pool of dedicated SQLite read
+/// RAII guard for a read-only SQLite connection acquired from [`StoreReader`].
+pub(crate) enum ReadConnGuard<'a> {
+    Direct(std::sync::MutexGuard<'a, Connection>),
+    Pooled(std::sync::MutexGuard<'a, Option<Connection>>),
+}
+
+impl Deref for ReadConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Direct(guard) => guard,
+            Self::Pooled(guard) => guard
+                .as_ref()
+                .expect("LazyReadPool slot must be initialized before returning guard"),
+        }
+    }
+}
+
+/// On-demand SQLite read connection pool.
+///
+/// Opens read connections lazily as concurrent reader demand grows, up to
+/// `slots.len()`. Single-threaded callers open only 1 read connection instead
+/// of eagerly allocating all `read_pool_size()` file descriptors and page
+/// caches up front.
+pub(crate) struct LazyReadPool {
+    db_path: PathBuf,
+    cache_kib: usize,
+    slots: Vec<Mutex<Option<Connection>>>,
+    open_count: AtomicUsize,
+}
+
+impl LazyReadPool {
+    pub(crate) fn new(db_path: PathBuf, pool_size: usize, cache_kib: usize) -> Self {
+        let mut slots = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            slots.push(Mutex::new(None));
+        }
+        Self {
+            db_path,
+            cache_kib,
+            slots,
+            open_count: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn open_connection_count(&self) -> usize {
+        self.open_count.load(Ordering::Acquire)
+    }
+
+    fn open_read_conn(&self) -> anyhow::Result<Connection> {
+        let rc = Connection::open(&self.db_path)?;
+        rc.execute_batch(&format!(
+            "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 10000;
+             PRAGMA cache_size = -{};
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 268435456;",
+            self.cache_kib
+        ))?;
+        Ok(rc)
+    }
+
+    fn acquire(&self) -> Option<ReadConnGuard<'_>> {
+        let n = self.slots.len();
+        if n == 0 {
+            return None;
+        }
+
+        // 1. Fast path: reuse an already-open idle slot (thread-affine first).
+        let opened = self.open_count.load(Ordering::Acquire);
+        if opened > 0 {
+            let home = read_slot_hint() % opened;
+            if let Ok(guard) = self.slots[home].try_lock()
+                && guard.is_some()
+            {
+                return Some(ReadConnGuard::Pooled(guard));
+            }
+            for offset in 1..opened {
+                if let Ok(guard) = self.slots[(home + offset) % opened].try_lock()
+                    && guard.is_some()
+                {
+                    return Some(ReadConnGuard::Pooled(guard));
+                }
+            }
+        }
+
+        // 2. Contention / first read: lazily open the next uninitialized slot.
+        if opened < n {
+            for idx in opened..n {
+                if let Ok(mut guard) = self.slots[idx].try_lock() {
+                    if guard.is_none() {
+                        match self.open_read_conn() {
+                            Ok(conn) => {
+                                *guard = Some(conn);
+                                self.open_count.fetch_add(1, Ordering::Release);
+                                return Some(ReadConnGuard::Pooled(guard));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    ?err,
+                                    "LazyReadPool failed to open read connection; falling back"
+                                );
+                                return None;
+                            }
+                        }
+                    }
+                    return Some(ReadConnGuard::Pooled(guard));
+                }
+            }
+        }
+
+        // 3. All slots busy: block on thread-affine slot and ensure initialized.
+        let slot = read_slot_hint() % n;
+        let mut guard = self.slots[slot].lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            match self.open_read_conn() {
+                Ok(conn) => {
+                    *guard = Some(conn);
+                    self.open_count.fetch_add(1, Ordering::Release);
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "LazyReadPool failed to open fallback read connection");
+                    return None;
+                }
+            }
+        }
+        Some(ReadConnGuard::Pooled(guard))
+    }
+}
+
+/// Cached sorted projection of `file_inventory` for zero-deserialization
+/// in-process `TokenBloom` scanning, invalidated atomically by `generation`.
+pub(crate) struct InventoryScanCache {
+    pub(crate) generation: u64,
+    pub(crate) max_rows: usize,
+    pub(crate) complete: bool,
+    pub(crate) rows: Arc<Vec<file_inventory::FileInventoryScanRow>>,
+}
+
+/// Read-only query interface backed by a lazy pool of dedicated SQLite read
 /// connections.
 ///
 /// All methods take `&self` and perform only SELECT queries on separate
 /// connections opened in `query_only` mode.  This allows concurrent reads
 /// during write transactions (WAL mode) and lets parallel readers run
-/// without serializing behind a single connection.
+/// without serializing behind a single connection, while avoiding eager FD and
+/// memory overhead on low-concurrency workloads.
 ///
 /// For mutations, use `Store` which owns the write connection and derefs
 /// to `StoreReader`.
 pub struct StoreReader {
     /// Write connection — all INSERT/UPDATE/DELETE/reference resolution.
     pub(crate) conn: Mutex<Connection>,
-    /// Read connection pool — all SELECT queries.  For file-backed databases
-    /// this holds several `Connection`s opened with `PRAGMA query_only = ON`
-    /// so reads never block writes (WAL mode) *and* parallel readers do not
-    /// serialize behind a single mutex.  For in-memory databases this is
-    /// empty and reads fall back to the write connection.
-    ///
-    /// See `docs/performance.md` Methodology §17 — a single read connection
-    /// turns every rayon worker into a queue behind one mutex.
-    pub(crate) read_pool: Vec<Mutex<Connection>>,
+    /// On-demand read connection pool for file-backed databases (`None` for
+    /// in-memory or single-connection read-only stores).
+    pub(crate) read_pool: Option<LazyReadPool>,
+    /// Monotonic generation bumped on every `file_inventory` mutation.
+    pub(crate) inventory_generation: AtomicU64,
+    /// Generation-validated in-memory `TokenBloom` scan snapshot.
+    pub(crate) inventory_scan_cache: RwLock<Option<Arc<InventoryScanCache>>>,
 }
 
 impl StoreReader {
+    /// Bump the `file_inventory` generation and clear any stale scan snapshot.
+    pub(crate) fn invalidate_inventory_scan_cache(&self) {
+        self.inventory_generation.fetch_add(1, Ordering::Release);
+        if let Ok(mut guard) = self.inventory_scan_cache.write() {
+            *guard = None;
+        }
+    }
+
+    /// Number of currently open read connections in the lazy pool (0 for
+    /// in-memory / read-only stores or before the first read query).
+    pub fn open_read_connection_count(&self) -> usize {
+        self.read_pool
+            .as_ref()
+            .map_or(0, LazyReadPool::open_connection_count)
+    }
+
     /// Lock a read connection for SELECT queries.
     ///
     /// For file-backed databases the read connections use `PRAGMA query_only = ON`
-    /// and run independently from the write connection.  For in-memory databases
-    /// this falls back to the write connection.
-    ///
-    /// Slot selection is thread-affine (each thread keeps the slot it was first
-    /// assigned) so a rayon worker reuses the same connection — preserving
-    /// SQLite's per-connection prepared-statement and page caches.  If that slot
-    /// is busy the remaining slots are probed with `try_lock` before blocking.
-    ///
-    /// Callers must still never hold a read guard across another read: with a
-    /// pool that usually finds a free slot instead of deadlocking, so it would
-    /// fail only under contention.  In-memory databases fall through to the
-    /// single write connection and deadlock deterministically, which is what
-    /// the tests exercise.
-    fn lock_read(&self) -> std::sync::MutexGuard<'_, Connection> {
-        let n = self.read_pool.len();
-        if n == 0 {
-            return self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        }
-        let home = read_slot_hint() % n;
-        if let Ok(guard) = self.read_pool[home].try_lock() {
+    /// and open lazily on demand. For in-memory databases this falls back to
+    /// the write connection.
+    fn lock_read(&self) -> ReadConnGuard<'_> {
+        if let Some(pool) = &self.read_pool
+            && let Some(guard) = pool.acquire()
+        {
             return guard;
         }
-        for offset in 1..n {
-            if let Ok(guard) = self.read_pool[(home + offset) % n].try_lock() {
-                return guard;
-            }
-        }
-        self.read_pool[home]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        ReadConnGuard::Direct(self.conn.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Find a symbol by its deterministic SymbolId.
@@ -215,32 +349,41 @@ impl StoreReader {
         }
     }
 
-    /// Batch-lookup symbols by IDs in a single query.
+    /// Batch-lookup symbols by IDs in chunked SQL queries (staying well within
+    /// SQLite's `SQLITE_MAX_VARIABLE_NUMBER` even for high-fanout symbols).
     pub fn find_symbols_by_ids(&self, ids: &[SymbolId]) -> anyhow::Result<Vec<SymbolDef>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        const CHUNK_SIZE: usize = 500;
         let conn = self.lock_read();
-        let placeholders: Vec<String> = (0..ids.len()).map(|i| format!("?{}", i + 1)).collect();
-        let sql = format!(
-            "SELECT symbol_id, file_id, kind, name, qualified_name, symbol_path_json,
-                    language,
-                    range_start_byte, range_end_byte, range_start_line, range_start_column,
-                    range_end_line, range_end_column,
-                    name_start_byte, name_end_byte, name_start_line, name_start_column,
-                    name_end_line, name_end_column,
-                    signature, visibility, exported, static_, async_,
-                    container_id, scope_id, package_name, namespace_path_json, layer
-             FROM symbols WHERE symbol_id IN ({})",
-            placeholders.join(","),
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let params: Vec<&dyn rusqlite::types::ToSql> = ids
-            .iter()
-            .map(|id| id as &dyn rusqlite::types::ToSql)
-            .collect();
-        let rows = stmt.query_map(params.as_slice(), row_to_symbol)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let mut results = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(CHUNK_SIZE) {
+            let placeholders: Vec<String> =
+                (0..chunk.len()).map(|i| format!("?{}", i + 1)).collect();
+            let sql = format!(
+                "SELECT symbol_id, file_id, kind, name, qualified_name, symbol_path_json,
+                        language,
+                        range_start_byte, range_end_byte, range_start_line, range_start_column,
+                        range_end_line, range_end_column,
+                        name_start_byte, name_end_byte, name_start_line, name_start_column,
+                        name_end_line, name_end_column,
+                        signature, visibility, exported, static_, async_,
+                        container_id, scope_id, package_name, namespace_path_json, layer
+                 FROM symbols WHERE symbol_id IN ({})",
+                placeholders.join(","),
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params: Vec<&dyn rusqlite::types::ToSql> = chunk
+                .iter()
+                .map(|id| id as &dyn rusqlite::types::ToSql)
+                .collect();
+            let rows = stmt.query_map(params.as_slice(), row_to_symbol)?;
+            for row in rows {
+                results.push(row?);
+            }
+        }
+        Ok(results)
     }
 }
 
@@ -423,7 +566,7 @@ impl Store {
     /// The read connection uses `PRAGMA query_only = ON` and runs
     /// independently from the write connection.  In WAL mode this
     /// allows concurrent reads during write transactions.
-    pub(crate) fn lock_read(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn lock_read(&self) -> ReadConnGuard<'_> {
         self.reader.lock_read()
     }
 
@@ -869,48 +1012,59 @@ impl Store {
         file_id: &FileId,
         facts: &FileFacts,
     ) -> anyhow::Result<()> {
-        // Any unchanged file that resolved a reference into the replaced
-        // file must leave the canonical-resolution fast path. Its source
-        // hash is unchanged, but its resolution context is not.
-        tx.execute(
-            r#"UPDATE extraction_state SET resolution_fingerprint = NULL
-               WHERE layer = 'resolution' AND unit_id IS NULL
-                 AND file_id IN (
-                   SELECT DISTINCT r.file_id FROM "references" r
-                   WHERE r.resolved_symbol_id IN (
-                       SELECT symbol_id FROM symbols WHERE file_id = ?1
-                   )
-                 )"#,
+        // Cold first-time file writes have no pre-existing symbols or
+        // references, so none of the 4 cross-table invalidation queries can
+        // affect any row. Probe with two index-backed EXISTS checks first.
+        let has_existing_facts: bool = tx.query_row(
+            r#"SELECT EXISTS(SELECT 1 FROM symbols WHERE file_id = ?1)
+                   OR EXISTS(SELECT 1 FROM "references" WHERE file_id = ?1)"#,
             params![file_id],
+            |row| row.get(0),
         )?;
-        // Invalidate cross-file references pointing to this file's symbols.
-        tx.execute(
-            r#"UPDATE "references" SET
-                resolved_symbol_id = NULL,
-                resolved_confidence = NULL,
-                resolved_strategy = NULL,
-                resolved_provenance = NULL, failure_json = NULL
-               WHERE resolved_symbol_id IN (
+        if has_existing_facts {
+            // Any unchanged file that resolved a reference into the replaced
+            // file must leave the canonical-resolution fast path. Its source
+            // hash is unchanged, but its resolution context is not.
+            tx.execute(
+                r#"UPDATE extraction_state SET resolution_fingerprint = NULL
+                   WHERE layer = 'resolution' AND unit_id IS NULL
+                     AND file_id IN (
+                       SELECT DISTINCT r.file_id FROM "references" r
+                       WHERE r.resolved_symbol_id IN (
+                           SELECT symbol_id FROM symbols WHERE file_id = ?1
+                       )
+                     )"#,
+                params![file_id],
+            )?;
+            // Invalidate cross-file references pointing to this file's symbols.
+            tx.execute(
+                r#"UPDATE "references" SET
+                    resolved_symbol_id = NULL,
+                    resolved_confidence = NULL,
+                    resolved_strategy = NULL,
+                    resolved_provenance = NULL, failure_json = NULL
+                   WHERE resolved_symbol_id IN (
+                        SELECT symbol_id FROM symbols WHERE file_id = ?1
+                   )"#,
+                params![file_id],
+            )?;
+            // Delete outgoing edges derived from this file's references.
+            tx.execute(
+                r#"DELETE FROM symbol_edges WHERE ref_id IN (
+                    SELECT reference_id FROM "references" WHERE file_id = ?1
+                )"#,
+                params![file_id],
+            )?;
+            // Delete incoming edges that target symbols belonging to this
+            // file. The target column has no FK, so CASCADE from files→symbols
+            // does not reach these rows.
+            tx.execute(
+                r#"DELETE FROM symbol_edges WHERE target IN (
                     SELECT symbol_id FROM symbols WHERE file_id = ?1
-               )"#,
-            params![file_id],
-        )?;
-        // Delete outgoing edges derived from this file's references.
-        tx.execute(
-            r#"DELETE FROM symbol_edges WHERE ref_id IN (
-                SELECT reference_id FROM "references" WHERE file_id = ?1
-            )"#,
-            params![file_id],
-        )?;
-        // Delete incoming edges that target symbols belonging to this
-        // file. The target column has no FK, so CASCADE from files→symbols
-        // does not reach these rows.
-        tx.execute(
-            r#"DELETE FROM symbol_edges WHERE target IN (
-                SELECT symbol_id FROM symbols WHERE file_id = ?1
-            )"#,
-            params![file_id],
-        )?;
+                )"#,
+                params![file_id],
+            )?;
+        }
         // Atomically delete old facts and insert new ones.
         tx.execute("DELETE FROM files WHERE file_id = ?1", params![file_id])?;
         write_file_facts(tx, facts)?;
@@ -940,58 +1094,94 @@ impl Store {
         file_id: &FileId,
         facts: &FileFacts,
     ) -> anyhow::Result<()> {
+        self.with_transaction(|tx| Self::upsert_resolution_symbols_tx(tx, file_id, facts))
+    }
+
+    /// Batch-upsert `ResolutionSymbols` layers for multiple files in a single
+    /// SQLite transaction. Amortizes commit/WAL overhead across parallel
+    /// extraction batches (import dependencies and cold scoped search).
+    pub fn upsert_resolution_symbols_batch(&self, batch: &[FileFacts]) -> anyhow::Result<usize> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
         self.with_transaction(|tx| {
-            // Sync files.content_hash if it has changed since the manifest
-            // index.  The layer hash must match the DB file hash for
-            // `has_complete_layer()` to recognise the layer as complete.
-            let db_hash: Option<String> = match tx.query_row(
-                "SELECT content_hash FROM files WHERE file_id = ?1",
-                params![file_id],
-                |row| row.get(0),
-            ) {
-                Ok(hash) => Some(hash),
-                Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                Err(e) => return Err(e.into()),
-            };
-            if let Some(ref db_hash) = db_hash
-                && db_hash != &facts.file.content_hash
-            {
+            for facts in batch {
+                Self::upsert_resolution_symbols_tx(tx, &facts.file.file_id, facts)?;
+            }
+            Ok(batch.len())
+        })
+    }
+
+    fn upsert_resolution_symbols_tx(
+        tx: &Transaction<'_>,
+        file_id: &FileId,
+        facts: &FileFacts,
+    ) -> anyhow::Result<()> {
+        // Sync files.content_hash if it has changed since the manifest
+        // index, or materialize the `files` row when arriving directly from
+        // cold `file_inventory`.
+        let db_hash: Option<String> = match tx.query_row(
+            "SELECT content_hash FROM files WHERE file_id = ?1",
+            params![file_id],
+            |row| row.get(0),
+        ) {
+            Ok(hash) => Some(hash),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        match db_hash {
+            None => {
+                tx.execute(
+                    r#"INSERT INTO files
+                       (file_id, path, language, content_hash, status, index_time)
+                       VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))"#,
+                    params![
+                        file_id,
+                        facts.file.path,
+                        facts.file.language.as_str(),
+                        facts.file.content_hash,
+                        facts.file.status.as_str(),
+                    ],
+                )?;
+            }
+            Some(ref existing_hash) if existing_hash != &facts.file.content_hash => {
                 tx.execute(
                     "UPDATE files SET content_hash = ?1 WHERE file_id = ?2",
                     params![facts.file.content_hash, file_id],
                 )?;
             }
+            Some(_) => {}
+        }
 
-            // Upsert symbols with resolution_symbols layer tag
-            if !facts.symbols.is_empty() {
-                write_symbols(tx, &facts.symbols, "resolution_symbols")?;
-            }
-            // Upsert scopes
-            if !facts.scopes.is_empty() {
-                write_scopes(tx, &facts.scopes)?;
-            }
-            // Upsert imports
-            if !facts.imports.is_empty() {
-                write_imports(tx, &facts.imports)?;
-            }
-            // Record the resolution_symbols layer
-            tx.execute(
-                "DELETE FROM extraction_state
-                 WHERE file_id = ?1 AND unit_id IS NULL AND layer = 'resolution_symbols'",
-                params![file_id],
-            )?;
-            tx.execute(
-                "INSERT INTO extraction_state
-                    (file_id, unit_id, layer, content_hash, status, capability_mask, updated_at)
-                 VALUES (?1, NULL, 'resolution_symbols', ?2, 'complete', ?3, datetime('now'))",
-                params![
-                    file_id,
-                    facts.file.content_hash,
-                    FactCoverage::MANIFEST as i64
-                ],
-            )?;
-            Ok(())
-        })
+        // Upsert symbols with resolution_symbols layer tag
+        if !facts.symbols.is_empty() {
+            write_symbols(tx, &facts.symbols, "resolution_symbols")?;
+        }
+        // Upsert scopes
+        if !facts.scopes.is_empty() {
+            write_scopes(tx, &facts.scopes)?;
+        }
+        // Upsert imports
+        if !facts.imports.is_empty() {
+            write_imports(tx, &facts.imports)?;
+        }
+        // Record the resolution_symbols layer
+        tx.execute(
+            "DELETE FROM extraction_state
+             WHERE file_id = ?1 AND unit_id IS NULL AND layer = 'resolution_symbols'",
+            params![file_id],
+        )?;
+        tx.execute(
+            "INSERT INTO extraction_state
+                (file_id, unit_id, layer, content_hash, status, capability_mask, updated_at)
+             VALUES (?1, NULL, 'resolution_symbols', ?2, 'complete', ?3, datetime('now'))",
+            params![
+                file_id,
+                facts.file.content_hash,
+                FactCoverage::MANIFEST as i64
+            ],
+        )?;
+        Ok(())
     }
 
     /// Query distinct function names from the symbol table for rule learning.
@@ -1315,8 +1505,6 @@ mod reference_resolutions_tests;
 
 #[cfg(test)]
 mod file_inventory_tests;
-#[cfg(test)]
-mod symbol_hints_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4001,6 +4189,203 @@ mod tests {
                     "final index {name} should exist after create_final_indexes_and_rebuild_fts"
                 );
             }
+        }
+
+        #[test]
+        fn cold_replace_fast_path_preserves_modified_invalidation_and_batch_joins() {
+            let store = test_store();
+
+            // 1. Cold first-write via `upsert_resolution_symbols_batch` on
+            //    inventory-only files (no pre-existing `files` row).
+            let fid_a = FileId::generate("src/a.ts");
+            let fid_b = FileId::generate("src/b.ts");
+            let sym_a = SymbolDef {
+                id: SymbolId::generate(&fid_a, "ts", "calleeFn", "function", None),
+                kind: SymbolKind::Function,
+                name: "calleeFn".into(),
+                qualified_name: "calleeFn".into(),
+                symbol_path: vec!["calleeFn".into()],
+                file_id: fid_a,
+                language: Language::TypeScript,
+                range: TextRange::default(),
+                name_range: TextRange::default(),
+                signature: Some("()".into()),
+                visibility: None,
+                exported: true,
+                static_: false,
+                async_: false,
+                container: None,
+                scope_id: None,
+                package_name: None,
+                namespace_path: vec![],
+                layer: "resolution_symbols".into(),
+            };
+            let sym_b = SymbolDef {
+                id: SymbolId::generate(&fid_b, "ts", "callerFn", "function", None),
+                kind: SymbolKind::Function,
+                name: "callerFn".into(),
+                qualified_name: "callerFn".into(),
+                symbol_path: vec!["callerFn".into()],
+                file_id: fid_b,
+                language: Language::TypeScript,
+                range: TextRange::default(),
+                name_range: TextRange::default(),
+                signature: Some("()".into()),
+                visibility: None,
+                exported: true,
+                static_: false,
+                async_: false,
+                container: None,
+                scope_id: None,
+                package_name: None,
+                namespace_path: vec![],
+                layer: "resolution_symbols".into(),
+            };
+            let facts_a = FileFacts {
+                file: FileInfo {
+                    file_id: fid_a,
+                    path: "src/a.ts".into(),
+                    language: Language::TypeScript,
+                    content_hash: "h_a_1".into(),
+                    status: ParseStatus::Success,
+                },
+                symbols: vec![sym_a.clone()],
+                ..Default::default()
+            };
+            let facts_b = FileFacts {
+                file: FileInfo {
+                    file_id: fid_b,
+                    path: "src/b.ts".into(),
+                    language: Language::TypeScript,
+                    content_hash: "h_b_1".into(),
+                    status: ParseStatus::Success,
+                },
+                symbols: vec![sym_b.clone()],
+                ..Default::default()
+            };
+            let written = store
+                .upsert_resolution_symbols_batch(&[facts_a.clone(), facts_b.clone()])
+                .unwrap();
+            assert_eq!(written, 2);
+            assert!(store.get_file(&fid_a).unwrap().is_some());
+            assert!(store.get_file(&fid_b).unwrap().is_some());
+
+            // 2. Replace cold file with structural facts + reference + closure
+            //    resolution and verify set-based JOINs.
+            let ref_id = ReferenceId::generate(
+                &fid_b,
+                Some(&sym_b.id),
+                10,
+                18,
+                "calleeFn",
+                ReferenceKind::Call,
+            );
+            let call_ref = ReferenceUse {
+                id: ref_id,
+                file_id: fid_b,
+                source_symbol: Some(sym_b.id),
+                scope_id: None,
+                kind: ReferenceKind::Call,
+                text: "calleeFn".into(),
+                name: "calleeFn".into(),
+                receiver: None,
+                arity: Some(0),
+                range: TextRange {
+                    start_byte: 10,
+                    end_byte: 18,
+                    start_line: 2,
+                    start_column: 4,
+                    end_line: 2,
+                    end_column: 12,
+                },
+                binding_id: None,
+                resolved: None,
+            };
+            let mut structural_b = facts_b.clone();
+            structural_b.references = vec![call_ref];
+            store
+                .replace_file_facts_with_invalidation(&fid_b, &structural_b)
+                .unwrap();
+            store
+                .update_reference_resolution(
+                    &ref_id,
+                    &ResolvedTarget {
+                        symbol_id: sym_a.id,
+                        confidence: Confidence::certain(),
+                        strategy: ResolutionStrategy::ExactMatch,
+                        provenance: Provenance::TreeSitter,
+                    },
+                )
+                .unwrap();
+            let existing_edge = RawEdge::new(
+                EdgeId::generate(&sym_b.id, &sym_a.id, "calls", Some(&ref_id), "tree_sitter"),
+                sym_b.id,
+                sym_a.id,
+                EdgeKind::Calls,
+                Confidence::certain(),
+                Provenance::TreeSitter,
+            );
+            store.insert_edges(&[existing_edge]).unwrap();
+
+            // Verify set-based closure edge input JOIN + batched target/caller queries.
+            store.insert_closure_generation("cl_join").unwrap();
+            store
+                .insert_reference_resolution(
+                    ref_id.as_bytes(),
+                    "cl_join",
+                    0,
+                    "closure_complete",
+                    Some(sym_a.id.as_bytes()),
+                    "closure_complete",
+                    "certain",
+                    "exact_match",
+                    Some("src/b.ts:exact_match:tree_sitter"),
+                )
+                .unwrap();
+            let targets = store
+                .get_resolved_targets_for_symbols_in_closure(
+                    "cl_join",
+                    &[sym_b.id],
+                    &[ReferenceKind::Call],
+                )
+                .unwrap();
+            assert_eq!(targets, vec![(sym_a.id, fid_a, SymbolKind::Function)]);
+            let callers = store
+                .get_callers_for_symbols_in_closure("cl_join", &[sym_a.id], ReferenceKind::Call)
+                .unwrap();
+            assert_eq!(callers, vec![(sym_b.id, fid_b)]);
+
+            store
+                .make_all_staged_resolutions_visible("cl_join")
+                .unwrap();
+            let inputs = store.get_visible_closure_edge_inputs("cl_join").unwrap();
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0].reference_id, ref_id);
+            assert_eq!(inputs[0].source_symbol, Some(sym_b.id));
+            assert_eq!(inputs[0].target_symbol_id, sym_a.id);
+            assert_eq!(inputs[0].target_symbol_kind, SymbolKind::Function);
+            assert_eq!(
+                inputs[0].existing_edge_provenance,
+                Some(Provenance::TreeSitter)
+            );
+
+            // 3. Modifying `fid_a` (which ALREADY has symbols) must STILL run
+            //    cross-file invalidation, clearing `fid_b`'s resolved target
+            //    and incoming edge into `fid_a`.
+            let mut modified_a = facts_a;
+            modified_a.file.content_hash = "h_a_2".into();
+            store
+                .replace_file_facts_with_invalidation(&fid_a, &modified_a)
+                .unwrap();
+            let refs_b = store.find_references_by_file(&fid_b).unwrap();
+            assert!(
+                refs_b[0].resolved.is_none(),
+                "modified file replacement must still invalidate incoming cross-file resolutions"
+            );
+            assert!(
+                store.find_edges_by_source(&sym_b.id).unwrap().is_empty(),
+                "modified file replacement must still delete incoming symbol_edges"
+            );
         }
     }
 }

@@ -146,8 +146,15 @@ impl ExploreDossierBuilder {
         let recommended_next_queries = candidates
             .iter()
             .map(|c| RecommendedQuery {
-                tool: "atlas_explore".to_string(),
-                args: serde_json::json!({"symbol": c.qualified_name}),
+                tool: "explore".to_string(),
+                args: serde_json::json!({
+                    "symbol": {
+                        "qualified_name": c.qualified_name,
+                        "file_path": c.file,
+                        "line": c.line,
+                        "kind": c.kind,
+                    }
+                }),
                 reason: format!("Explore '{}' at {}:{}", c.qualified_name, c.file, c.line),
             })
             .collect();
@@ -683,28 +690,28 @@ fn generate_recommendations(
 
     if has_incoming_calls && has_outgoing_calls {
         recs.push(RecommendedQuery {
-            tool: "atlas_calls".to_string(),
+            tool: "calls".to_string(),
             args: serde_json::json!({"symbol": qname, "direction": "both", "depth": 2}),
             reason: "Explore call graph 2 hops in both directions (has both callers and callees)"
                 .to_string(),
         });
     } else if has_incoming_calls {
         recs.push(RecommendedQuery {
-            tool: "atlas_calls".to_string(),
-            args: serde_json::json!({"symbol": qname, "direction": "incoming", "depth": 2}),
-            reason: "Explore incoming callers up to 2 hops".to_string(),
+            tool: "calls".to_string(),
+            args: serde_json::json!({"symbol": qname, "direction": "incoming"}),
+            reason: "List incoming callers (1-hop)".to_string(),
         });
     } else if has_outgoing_calls {
         recs.push(RecommendedQuery {
-            tool: "atlas_calls".to_string(),
-            args: serde_json::json!({"symbol": qname, "direction": "outgoing", "depth": 2}),
-            reason: "Explore outgoing callees up to 2 hops".to_string(),
+            tool: "calls".to_string(),
+            args: serde_json::json!({"symbol": qname, "direction": "outgoing"}),
+            reason: "List outgoing callees (1-hop)".to_string(),
         });
     }
 
     if has_non_call || has_incoming_calls || has_outgoing_calls {
         recs.push(RecommendedQuery {
-            tool: "atlas_symbol".to_string(),
+            tool: "symbol".to_string(),
             args: serde_json::json!({"symbol": qname, "view": "context"}),
             reason: "Get rich structured context for this symbol".to_string(),
         });
@@ -1158,9 +1165,16 @@ mod tests {
         assert_eq!(response.candidates.len(), 2);
         assert_eq!(response.recommended_next_queries.len(), 2);
 
-        // Each recommendation uses atlas_explore with the qualified name.
-        assert_eq!(response.recommended_next_queries[0].tool, "atlas_explore");
-        assert_eq!(response.recommended_next_queries[0].args["symbol"], "A.foo");
+        // Each recommendation uses explore with a structured selector.
+        assert_eq!(response.recommended_next_queries[0].tool, "explore");
+        assert_eq!(
+            response.recommended_next_queries[0].args["symbol"]["qualified_name"],
+            "A.foo"
+        );
+        assert_eq!(
+            response.recommended_next_queries[0].args["symbol"]["file_path"],
+            "a.ts"
+        );
     }
 
     #[test]
@@ -1508,7 +1522,7 @@ mod tests {
         let has_both = dossier
             .recommended_next_queries
             .iter()
-            .any(|r| r.tool == "atlas_calls" && r.args["direction"] == "both");
+            .any(|r| r.tool == "calls" && r.args["direction"] == "both");
         assert!(has_both, "expected 'both' direction recommendation");
     }
 

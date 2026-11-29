@@ -60,11 +60,16 @@ impl LexicalBinder {
     /// Runs the adapter's `lexical_query()`, normalizes captures into
     /// `BindingDef` structs, resolves scope containment, and creates
     /// one `BindingUse` per captured binding site.
+    /// Extract lexical binding definitions and declaration-as-use sites,
+    /// optionally skipping captures strictly inside sorted, disjoint sibling
+    /// callable body ranges (`skip_ranges`) while retaining all module-level,
+    /// enclosing-ancestor, and target-unit bindings.
     pub(crate) fn extract(
         lexical_spec: &dyn LexicalBindingSpec,
         ctx: &ExtractionCtx<'_>,
         scopes: &[ScopeDef],
         symbols: &[SymbolDef],
+        skip_ranges: Option<&[(u32, u32)]>,
     ) -> anyhow::Result<LexicalBindingResult> {
         let query_src = lexical_spec.lexical_query();
         if query_src.trim().is_empty() {
@@ -93,10 +98,17 @@ impl LexicalBinder {
             anyhow::Error::new(filled)
         })?;
 
-        // Normalize each capture into a BindingDef
+        // Normalize each capture into a BindingDef, skipping captures inside
+        // disjoint sibling callable bodies when running in LazyDataflow mode.
         let mut bindings: Vec<BindingDef> = Vec::new();
         let nctx = ctx.normalize_ctx();
         for (name, node) in captures {
+            if let Some(ranges) = skip_ranges
+                && !ranges.is_empty()
+                && inside_disjoint_range(node.start_byte() as u32, node.end_byte() as u32, ranges)
+            {
+                continue;
+            }
             let capture = Capture { name, node };
             match lexical_spec.normalize(nctx, capture) {
                 Some(binding) => bindings.push(binding),
@@ -186,6 +198,18 @@ impl LexicalBinder {
 
         Ok(LexicalBindingResult { bindings, uses })
     }
+}
+
+/// Binary-search check whether `[start, end]` is contained inside any sorted,
+/// merged disjoint `(rs, re)` skip interval.
+#[inline]
+fn inside_disjoint_range(start: u32, end: u32, sorted_disjoint: &[(u32, u32)]) -> bool {
+    let idx = sorted_disjoint.partition_point(|&(rs, _)| rs <= start);
+    if idx == 0 {
+        return false;
+    }
+    let (rs, re) = sorted_disjoint[idx - 1];
+    start >= rs && end <= re
 }
 
 #[cfg(test)]
@@ -279,7 +303,7 @@ mod tests {
             language: Language::TypeScript,
         };
 
-        let result = LexicalBinder::extract(lexical_spec, &ctx, &scopes, &symbols).unwrap();
+        let result = LexicalBinder::extract(lexical_spec, &ctx, &scopes, &symbols, None).unwrap();
 
         assert!(!result.bindings.is_empty(), "Should have lexical bindings");
         // Should have at least 'req' (parameter) and 'name' (local)

@@ -261,7 +261,7 @@ Trace tools return the `TraceQueryResponse<T>` envelope documented in [`docs/tra
 
 ## Architecture
 
-Atlas is a Rust workspace with 16 Cargo packages. The public entry points are `atlas-cli` (CLI + TUI), `atlas-mcp`, and the `atlas-engine` facade. Engine internals are split by responsibility so extraction, persistence, graph construction, search, context, dossier assembly, focus scheduling, and trace can evolve independently. Schema V5 uses one persistent SQLite database with bounded Focus extraction. Bindings persist their source-order activation point, and CFG nodes persist managed-resource lexical ownership so ordered shadowing and path-isolated scope exits survive indexing.
+Atlas is a Rust workspace with 16 Cargo packages. The public entry points are `atlas-cli` (CLI + TUI), `atlas-mcp`, and the `atlas-engine` facade. Engine internals are split by responsibility so extraction, persistence, graph construction, search, context, dossier assembly, focus scheduling, and trace can evolve independently. Schema V6 uses one persistent SQLite database with bounded Focus extraction, pure-Rust `ignore` discovery, and persisted `TokenBloom` filters (no external `rg`/`git`/`kill` binaries required). Bindings persist their source-order activation point, and CFG nodes persist managed-resource lexical ownership so ordered shadowing and path-isolated scope exits survive indexing.
 
 For a cold scoped query, Focus keeps two distinct boundaries: relevant files receive
 structural extraction, while import/include dependencies normally receive only

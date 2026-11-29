@@ -300,3 +300,265 @@ fn symbol_context_without_focus_init() {
         );
     }
 }
+
+// =========================================================================
+// Test 4: Full cold-repo Focus workflow (search → detail → calls → explore → trace → lifecycle)
+// =========================================================================
+
+#[test]
+fn cold_focus_workflow_completes_foreground_queries_on_first_call() {
+    let temp_dir = tempfile::TempDir::with_prefix("atlas-cold-workflow-").expect("create temp dir");
+    let root = temp_dir.path();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("create src");
+
+    // 36 cold C files so we exercise exhaustive TokenBloom/SIMD pre-filtering
+    // well past the legacy 2-file synchronous threshold.
+    for idx in 0..34 {
+        std::fs::write(
+            src.join(format!("filler_{idx:02}.c")),
+            format!("int filler_fn_{idx}(int x) {{ return x + {idx}; }}\n"),
+        )
+        .expect("write filler");
+    }
+    std::fs::write(
+        src.join("helper.h"),
+        "#ifndef HELPER_H\n#define HELPER_H\nint helper_work(int v);\n#endif\n",
+    )
+    .expect("write helper.h");
+    std::fs::write(
+        src.join("helper.c"),
+        r#"#include "helper.h"
+#include <stdlib.h>
+
+static int helper_leaf(int v) {
+    return v * 2;
+}
+
+int helper_work(int v) {
+    void *buf = malloc(16);
+    if (!buf) return -1;
+    int res = helper_leaf(v);
+    free(buf);
+    return res;
+}
+"#,
+    )
+    .expect("write helper.c");
+    std::fs::write(
+        src.join("entry.c"),
+        r#"#include "helper.h"
+
+int entry_dispatch(int n) {
+    return helper_work(n + 1);
+}
+"#,
+    )
+    .expect("write entry.c");
+
+    let mut router = setup_router(root);
+
+    // 1. Cold scoped search over 37 files -> complete on first call without ticket!
+    let (search_resp, search_err) = call_tool(
+        &mut router,
+        "search",
+        &json!({"query": "helper_work", "scope": "src", "limit": 10}),
+    );
+    assert!(!search_err, "cold search failed: {search_resp}");
+    assert_eq!(
+        search_resp["coverage"]["state"], "complete",
+        "{search_resp}"
+    );
+    assert!(
+        search_resp["analysis"].get("retry_after_ms").is_none(),
+        "cold search under cap must not emit retry ticket: {search_resp}"
+    );
+    assert_eq!(search_resp["total"], 1, "{search_resp}");
+
+    // 2. symbol(detail) with includeCode -> complete on first call without ticket!
+    let (detail_resp, detail_err) = call_tool(
+        &mut router,
+        "symbol",
+        &json!({
+            "symbol": { "qualified_name": "helper_work", "file_path": "src/helper.c" },
+            "view": "detail",
+            "includeCode": true
+        }),
+    );
+    assert!(!detail_err, "symbol(detail) failed: {detail_resp}");
+    assert!(
+        detail_resp["analysis"].get("retry_after_ms").is_none(),
+        "symbol(detail) must not block on warming: {detail_resp}"
+    );
+    assert!(
+        detail_resp
+            .get("source")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains("helper_leaf")),
+        "symbol(detail) must include source: {detail_resp}"
+    );
+
+    // 3. 1-hop calls(outgoing) -> Store fast path, complete on first call without ticket!
+    let (out_resp, out_err) = call_tool(
+        &mut router,
+        "calls",
+        &json!({
+            "symbol": { "qualified_name": "helper_work", "file_path": "src/helper.c" },
+            "direction": "outgoing"
+        }),
+    );
+    assert!(!out_err, "calls(outgoing) failed: {out_resp}");
+    assert!(
+        out_resp["analysis"].get("retry_after_ms").is_none(),
+        "1-hop calls(outgoing) must not block on warming: {out_resp}"
+    );
+    let callees = out_resp["callees"].as_array().expect("callees array");
+    assert!(
+        callees
+            .iter()
+            .any(|c| c["name"].as_str() == Some("helper_leaf")),
+        "expected helper_leaf in callees: {out_resp}"
+    );
+
+    // 4. calls(incoming) -> discovers entry_dispatch via in-process candidate scan!
+    let (in_resp, in_err) = call_tool(
+        &mut router,
+        "calls",
+        &json!({
+            "symbol": { "qualified_name": "helper_work", "file_path": "src/helper.c" },
+            "direction": "incoming"
+        }),
+    );
+    assert!(!in_err, "calls(incoming) failed: {in_resp}");
+    let callers = in_resp["callers"].as_array().expect("callers array");
+    assert!(
+        callers
+            .iter()
+            .any(|c| c["name"].as_str() == Some("entry_dispatch")),
+        "expected entry_dispatch in callers: {in_resp}"
+    );
+
+    // 5. trace(point) -> foreground-complete without blocking on warming!
+    let (trace_resp, trace_err) = call_tool(
+        &mut router,
+        "trace",
+        &json!({
+            "kind": "point",
+            "file_path": "src/helper.c",
+            "line": 10,
+            "column": 15
+        }),
+    );
+    assert!(!trace_err, "trace(point) failed: {trace_resp}");
+    assert!(
+        trace_resp["analysis"].get("retry_after_ms").is_none(),
+        "trace(point) must not block on warming: {trace_resp}"
+    );
+
+    // 6. lifecycle -> foreground synchronous single-function dataflow on C!
+    let (life_resp, life_err) = call_tool(
+        &mut router,
+        "lifecycle",
+        &json!({
+            "symbol": { "qualified_name": "helper_work", "file_path": "src/helper.c" },
+            "field": "buf"
+        }),
+    );
+    assert!(!life_err, "lifecycle failed: {life_resp}");
+    assert!(
+        life_resp["analysis"].get("retry_after_ms").is_none(),
+        "single-function C lifecycle should finish synchronously in foreground budget: {life_resp}"
+    );
+}
+
+#[test]
+fn cold_position_symbol_trace_and_search_symbol_ref_roundtrip() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("mkdir");
+    std::fs::write(
+        src.join("cold_a.c"),
+        r#"int shared_name(int x) {
+    int mid = x + 1;
+    return mid * 2;
+}
+"#,
+    )
+    .expect("write cold_a.c");
+    std::fs::write(
+        src.join("cold_b.c"),
+        r#"int shared_name(int y) {
+    int other = y + 3;
+    return other * 4;
+}
+"#,
+    )
+    .expect("write cold_b.c");
+
+    let mut router = setup_router(root);
+
+    // 1. Cold symbol(file_path, line, column) inside multiline body (col 15 > closing '}' col 1)
+    let (pos_resp, pos_err) = call_tool(
+        &mut router,
+        "symbol",
+        &json!({
+            "file_path": "src/cold_a.c",
+            "line": 2,
+            "column": 15,
+            "includeCode": true
+        }),
+    );
+    assert!(!pos_err, "cold symbol(file_path, line) failed: {pos_resp}");
+    assert_eq!(pos_resp["name"], "shared_name");
+    assert_eq!(pos_resp["file"], "src/cold_a.c");
+    assert!(
+        pos_resp["source"]
+            .as_str()
+            .is_some_and(|s| s.contains("mid"))
+    );
+
+    // 2. Cold trace(point) directly on never-materialized cold_b.c
+    let (tr_resp, tr_err) = call_tool(
+        &mut router,
+        "trace",
+        &json!({
+            "kind": "point",
+            "file_path": "src/cold_b.c",
+            "line": 2,
+            "column": 9
+        }),
+    );
+    assert!(!tr_err, "cold trace(point) failed: {tr_resp}");
+    assert_eq!(tr_resp["ok"], true, "{tr_resp}");
+
+    // 3. search returns symbol_ref that works directly in symbol(detail) & explore uses short tool names
+    let (sr_resp, sr_err) = call_tool(
+        &mut router,
+        "search",
+        &json!({"query": "shared_name", "scope": "src", "limit": 10}),
+    );
+    assert!(!sr_err, "search failed: {sr_resp}");
+    assert_eq!(sr_resp["coverage"]["state"], "complete", "{sr_resp}");
+    assert!(
+        sr_resp
+            .get("warnings")
+            .and_then(|w| w.as_array())
+            .is_none_or(|arr| !arr.iter().any(|v| v
+                .as_str()
+                .is_some_and(|s| s.contains("Using focus file inventory")))),
+        "complete cold search must not emit noisy inventory warning: {sr_resp}"
+    );
+    let first_ref = sr_resp["results"][0]["symbol_ref"].clone();
+    assert!(
+        first_ref.is_object(),
+        "search hit must include symbol_ref: {sr_resp}"
+    );
+    let (det_resp, det_err) = call_tool(
+        &mut router,
+        "symbol",
+        &json!({"symbol": first_ref, "view": "detail"}),
+    );
+    assert!(!det_err, "symbol_ref roundtrip failed: {det_resp}");
+    assert_eq!(det_resp["name"], "shared_name");
+}

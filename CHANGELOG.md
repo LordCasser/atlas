@@ -4,6 +4,115 @@ All notable changes to Atlas will be documented in this file.
 
 ---
 
+## [1.7.2] - 2026-11-29
+
+Atlas 1.7.2 removes all external CLI subprocess dependencies (`rg`, `git`, `kill`),
+introduces a pure-Rust `TokenBloom` + SIMD cold-repo pipeline (Schema V6), decouples
+foreground blocking from background hot-region warming, polishes MCP cold-repo UX
+ergonomics, and hardens SQLite connection pooling, memory caching, and concurrency.
+
+### Upgrading
+
+- The SQLite schema moves from V5 to V6: `file_inventory` now persists 256-byte
+  dual-mode `token_bloom` bitmaps (`token_bloom`, `bloom_mtime`, `bloom_size`)
+  for zero-false-negative in-process pre-filtering, and the obsolete
+  `symbol_hints` table has been removed. Remove existing `.atlas/atlas.db`
+  files to rebuild under Schema V6.
+
+### Performance & Focus Architecture
+
+- **Zero external CLI dependencies**: Removed all production subprocess calls
+  to `rg`, `git`, and `kill`. File discovery now uses pure-Rust `ignore`
+  (honoring `.gitignore`, `.git/info/exclude`, `.atlasignore`, and scoped
+  subtree rooting), candidate discovery uses a 3-tier in-process L0 path +
+  L2 persisted `TokenBloom` + L1 Rayon/`memchr`/`aho-corasick` SIMD scanner
+  (with legacy encoding decoding), and stale lock PID liveness checks use
+  native OS syscalls (`libc::kill` / Win32 `OpenProcess`). Verified with an
+  end-to-end `PATH=""` MCP stdio test.
+- **Foreground blocking vs. background warming decoupling**: Split
+  `FocusResult.pending_closure_ids` (query-blocking) from
+  `warming_closure_ids` (preemptible background warming). `symbol(detail)`,
+  `trace(point)`, 1-hop `calls(outgoing)` (with foreground 2-hop import
+  resolution), and single-function C/C++ `lifecycle` / `branch_diff` (within
+  an 8-second foreground dataflow budget) now complete directly on the first
+  call without waiting for background expansion. Replaced fixed 500ms/100ms
+  polling sleeps in `FocusScheduler`, `JobTracker`, and MCP's settle gate with
+  `Condvar` event-driven wakeups and foreground write preemption.
+- **Cold scoped `search` complete fast path & parallel Focus pipeline**:
+  Non-`@Decorator` cold scoped searches now run exhaustive in-process
+  `TokenBloom` + SIMD pre-filtering and parallel Rayon `ResolutionSymbols`
+  extraction in a single transaction, returning `coverage.state = "complete"`
+  on the first call when matched cold candidates are `<= 32`. Over-cap deferred
+  files warm in bounded file-only batches (`FocusSeed::Files`) without
+  `SameDirectory` 100-file fanout. Multi-file closure materialization now uses
+  Rayon + single-transaction batch commits (with a cold first-write fast path
+  skipping 4 cross-table invalidation queries), Semi-Naive incremental closure
+  resolution (`ClosureResolutionCache`), and single-SQL JOIN edge building in
+  `FocusGraphBuilder`.
+- **True `HotRegionTracker`, function-level `LazyDataflow`, and zero-copy
+  `GraphState`**: Upgraded `HotRegionTracker` to separate disjoint
+  `core_files`/`boundary_files`, track `RegionCoverage` direction/layer masks,
+  reflow completed background jobs, and feed MCP `InvestigationState` files
+  into low-priority `Recent` warming. Pruned unrelated sibling function bodies
+  during `ExtractionMode::LazyDataflow` CFG, lexical, and
+  `QueryCursor::set_byte_range` dataflow extraction (100% parity across all 14
+  languages). Switched `GraphState::refresh_graph_for_files` to
+  `Store::find_files_by_ids` + `Arc::make_mut` zero-copy in-place CoW updates,
+  and added a Store-indexed 1-hop fast path for Focus-mode `calls(outgoing |
+  incoming)` avoiding full `GraphSnapshot` initialization.
+
+### MCP UX & Cold-Repo Ergonomics
+
+- **Actionable dossier recommendations & schema parity**: Fixed stale `atlas_*`
+  tool names and invalid `depth: 2` on 1-hop `calls(incoming|outgoing)` in
+  `explore` recommendations (`dossier` + `tool_schemas`), and upgraded
+  `lifecycle.symbol` / `branch_diff.symbol` schemas to accept structured
+  `SymbolSelector` objects (`oneOf`: string | `SymbolSelector`).
+- **Seamless `search` → follow-up round-trip**: Added 1-based `symbol_ref`
+  (`SymbolSelector`) to `search` hits, accepted `#[serde(alias = "file")]` on
+  `SymbolSelector.file_path`, and aligned 1-based/0-based line reporting across
+  `calls` and `symbol`.
+- **Cold-file ergonomics across position/trace/dependency tools**: Fixed
+  `symbol(file_path, line)` (cold file resolution, real Focus prepare, and
+  multiline range matching without rectangular column false negatives), and
+  wired on-demand cold file registration (`resolve_or_register_project_file_id`
+  + `"file"` alias) into `trace(kind="point" | "variable")` and
+  `file_dependencies`.
+- **Honest oversized-file `partial` diagnostics & defensive runtime bounds**:
+  Propagated `oversized_skipped` (>4 MiB) counts from `CandidateScanner` into
+  `SearchCoverage::Partial` and `GapRecord.detail`, suppressed redundant focus
+  inventory warnings on `complete` searches, replaced panicking `Instant`
+  subtraction in `job_runtime.rs` with `elapsed()`, and capped
+  `InvestigationState` `related_symbols`/`related_files` at 64 entries.
+
+### Runtime & Resource Hardening
+
+- **Lazy SQLite read pool & bounded page cache**: Replaced eager opening of
+  `read_pool_size()` read connections in `StoreReader` with `LazyReadPool`
+  (0 eager read FDs at open, 1 FD for single-threaded readers, lazy expansion on
+  concurrent reads) and divided the 64 MiB read cache budget across pool slots.
+  Resolves macOS default `ulimit -n = 256` FD exhaustion on parallel multi-DB
+  workloads (`focus_materialize_e2e` 54/54 passing at `ulimit -n 256`).
+- **Generation-validated in-memory `TokenBloom` scan cache & precompiled
+  probes**: Added `InventoryScanCache` (invalidated atomically via
+  `inventory_generation: AtomicU64` on every `file_inventory` mutation) and
+  `CompiledBloomProbe` bitmask probing with zero-copy slice borrowing and
+  scope binary search. Drops whole Linux 7.1.0 kernel (64,405 files) search
+  misses from `110.1 ms` to `68.3 ms` and in-memory scoped hits to `1.3 ms`.
+- **Lock-free `QueryRuntime`, `Explore` hot-region reuse, batched node lookups,
+  and bounded resolver caches**: Added lock-free `tier0_complete: Arc<AtomicBool>`,
+  merged `QueryRuntime::prepare()` into a single mutex acquisition, made
+  `warm_investigation_files()` non-blocking (`try_lock`), aligned
+  `required_region_coverage(QueryIntent::Explore)` with `strategies_for(Explore)`
+  (dropping repeat Linux 7.1.0 `explore` from `1,152.4 ms` to `11.5 ms`),
+  passed `symbol_id` and real `catalog_tier` into `explore`, batched N+1
+  `find_symbol_by_id` loops in `calls` / `path` via chunked
+  `Store::find_symbols_by_ids` (`CHUNK_SIZE = 500`), and added periodic
+  `ImportResolver::clear_caches()` cleanup in `ClosureEngine` (every 64
+  closures).
+
+---
+
 ## [1.7.1] - 2026-11-16
 
 Atlas 1.7.1 fixes cold MCP search on Windows, preserves index scope and

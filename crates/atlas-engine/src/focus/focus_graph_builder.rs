@@ -16,12 +16,13 @@
 
 use std::sync::Arc;
 
-use db::{CandidateEdge, ClosureResolution, Store};
+use db::{CandidateEdge, ClosureEdgeInput, Store};
 use graph::GraphBuilderStats;
+use types::Confidence;
+use types::RawEdge;
 use types::enums::{EdgeKind, Provenance, ReferenceKind, ResolutionStrategy, SymbolKind};
 use types::ids::EdgeId;
 use types::structs::{AnswerQuality, CoverageTier, SemanticConfidence, SymbolTier};
-use types::{Confidence, RawEdge, SymbolId};
 
 use super::edge_policy::{EdgeConflictPolicy, EdgeResolution};
 
@@ -59,10 +60,17 @@ impl FocusGraphBuilder {
         closure_id: &str,
         generation: i64,
     ) -> anyhow::Result<FocusBuildResult> {
-        // 1. Load all visible resolutions for this closure
-        let resolutions = self.store.get_visible_resolutions_for_closure(closure_id)?;
+        // A reference has one canonical resolution within a committed focus
+        // view. Remove focus-derived targets selected by older closures before
+        // loading existing canonical edges via the single-SQL JOIN;
+        // repository-complete edges are preserved.
+        self.store.delete_superseded_focus_edges(closure_id)?;
 
-        if resolutions.is_empty() {
+        // 1. Load all visible resolutions pre-joined with references, target
+        //    symbol kinds, and existing canonical edges in ONE SQL query.
+        let inputs = self.store.get_visible_closure_edge_inputs(closure_id)?;
+
+        if inputs.is_empty() {
             return Ok(FocusBuildResult {
                 stats: GraphBuilderStats {
                     edges_built: 0,
@@ -73,85 +81,50 @@ impl FocusGraphBuilder {
             });
         }
 
-        // A reference has one canonical resolution within a committed focus
-        // view. Remove focus-derived targets selected by older closures before
-        // materializing this closure; repository-complete edges are preserved.
-        self.store.delete_superseded_focus_edges(closure_id)?;
-
         let mut canonical_edges: Vec<RawEdge> = Vec::new();
         let mut candidate_rows: Vec<CandidateEdge> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         let mut edges_built: usize = 0;
 
-        for res in &resolutions {
-            // 2a. Look up the reference
-            let reference = match self.store.get_reference_by_id(&res.reference_id)? {
-                Some(r) => r,
-                None => {
-                    warnings.push(format!(
-                        "reference {:?} not found for closure {closure_id}",
-                        res.reference_id
-                    ));
-                    continue;
-                }
-            };
-
-            // 2b. Look up the target symbol
-            let target_bytes: [u8; 32] = match res.target_symbol_id.as_slice().try_into() {
-                Ok(b) => b,
-                Err(_) => {
-                    warnings.push("invalid target_symbol_id blob length".to_string());
-                    continue;
-                }
-            };
-            let target_sym_id = SymbolId::from_bytes(target_bytes);
-            let target_sym = match self.store.find_symbol_by_id(&target_sym_id)? {
-                Some(s) => s,
-                None => {
-                    warnings.push(format!(
-                        "target symbol {:?} not found for closure {closure_id}",
-                        res.target_symbol_id
-                    ));
-                    continue;
-                }
-            };
-
-            // 2c. Derive edge kind from reference + target
-            let edge_kind = match derive_edge_kind(&reference.kind, &target_sym.kind) {
+        for input in &inputs {
+            // 2a. Derive edge kind from reference + target
+            let edge_kind = match derive_edge_kind(&input.reference_kind, &input.target_symbol_kind)
+            {
                 Some(k) => k,
                 None => continue, // e.g. call reference to non-callable symbol
             };
 
             // Source symbol
-            let source = match reference.source_symbol {
+            let source = match input.source_symbol {
                 Some(s) => s,
                 None => {
                     warnings.push(format!(
                         "reference {:?} has no source_symbol; skipping",
-                        reference.id
+                        input.reference_id
                     ));
                     continue;
                 }
             };
 
-            // 2d. Build AnswerQuality for the incoming edge
-            let incoming_precision =
-                build_incoming_precision(closure_id, &res.coverage_tier, &res.semantic_confidence);
+            // 2b. Build AnswerQuality for the incoming edge
+            let incoming_precision = build_incoming_precision(
+                closure_id,
+                &input.coverage_tier,
+                &input.semantic_confidence,
+            );
 
-            // 2e. Check existing canonical edge
-            let existing =
-                self.store
-                    .find_edge_by_source_target_kind(&source, &target_sym_id, &edge_kind)?;
-
-            let existing_precision: Option<AnswerQuality> = existing
+            // 2c. Existing canonical edge precision from the pre-joined row
+            let existing_precision: Option<AnswerQuality> = input
+                .existing_edge_provenance
                 .as_ref()
-                .map(|e| edge_to_precision(&e.provenance, e.confidence));
+                .zip(input.existing_edge_confidence)
+                .map(|(prov, conf)| edge_to_precision(prov, Confidence::new(conf)));
 
-            // 2f. Apply conflict policy
+            // 2d. Apply conflict policy
             let resolution =
                 EdgeConflictPolicy::resolve(existing_precision.as_ref(), &incoming_precision, None);
 
-            // 2g. Route based on resolution
+            // 2e. Route based on resolution
             match resolution {
                 EdgeResolution::Keep => {
                     // Existing edge is better or equal — skip
@@ -160,26 +133,26 @@ impl FocusGraphBuilder {
                 EdgeResolution::Replace => {
                     // Write as canonical edge
                     let confidence = semantic_confidence_to_f32(&incoming_precision.confidence);
-                    let provenance = build_focus_provenance(closure_id, generation, res);
+                    let provenance = build_focus_provenance(closure_id, generation, input);
 
                     let mut edge = RawEdge::new(
                         EdgeId::generate(
                             &source,
-                            &target_sym_id,
+                            &input.target_symbol_id,
                             edge_kind.as_str(),
-                            Some(&reference.id),
+                            Some(&input.reference_id),
                             provenance.as_str(),
                         ),
                         source,
-                        target_sym_id,
+                        input.target_symbol_id,
                         edge_kind,
                         Confidence::new(confidence),
                         provenance,
                     );
-                    edge.ref_id = Some(reference.id);
-                    edge.location = Some(reference.range);
+                    edge.ref_id = Some(input.reference_id);
+                    edge.location = Some(input.reference_range);
                     edge.resolved_by = Some(
-                        ResolutionStrategy::from_str(&res.resolution_strategy)
+                        ResolutionStrategy::from_str(&input.resolution_strategy)
                             .unwrap_or(ResolutionStrategy::ExactMatch),
                     );
                     canonical_edges.push(edge);
@@ -189,10 +162,10 @@ impl FocusGraphBuilder {
                     // Write as candidate edge
                     candidate_rows.push(CandidateEdge {
                         source: source.as_bytes().to_vec(),
-                        target: Some(target_sym_id.as_bytes().to_vec()),
+                        target: Some(input.target_symbol_id.as_bytes().to_vec()),
                         kind: edge_kind.as_str().to_string(),
-                        coverage_tier: res.coverage_tier.clone(),
-                        semantic_confidence: res.semantic_confidence.clone(),
+                        coverage_tier: input.coverage_tier.clone(),
+                        semantic_confidence: input.semantic_confidence.clone(),
                         candidate_count: None,
                         closure_id: closure_id.to_string(),
                         generation,
@@ -360,7 +333,7 @@ fn semantic_confidence_to_f32(sc: &SemanticConfidence) -> f32 {
 fn build_focus_provenance(
     closure_id: &str,
     _generation: i64,
-    _res: &ClosureResolution,
+    _input: &ClosureEdgeInput,
 ) -> Provenance {
     Provenance::FocusClosure(closure_id.to_string())
 }

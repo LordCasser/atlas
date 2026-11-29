@@ -303,6 +303,35 @@ impl ToolRouter {
         ))
     }
 
+    /// Resolve a graph symbol, triggering Focus preparation once on a cold miss
+    /// using the caller's exact `QueryIntent` and returning the resulting
+    /// `FocusResult` + warnings so downstream handlers can reuse it without
+    /// running `prepare_focus_query_with_roots` a second time.
+    pub(crate) fn resolve_graph_symbol_with_focus_retry_and_intent(
+        &self,
+        input: &SymbolInput,
+        policy: SymbolResolutionPolicy,
+        intent: atlas_engine::QueryIntent,
+        include_roots: &[atlas_engine::IncludeRoot],
+    ) -> Result<
+        (
+            SymbolResolution,
+            Option<atlas_engine::focus::runtime::FocusResult>,
+            Vec<String>,
+        ),
+        String,
+    > {
+        let resolution = self.resolve_symbol_input(input, policy)?;
+        if !matches!(resolution, SymbolResolution::NotFound { .. }) {
+            return Ok((resolution, None, Vec::new()));
+        }
+
+        let (focus_result, focus_warnings) =
+            self.prepare_focus_query_with_roots(Some(intent), include_roots.to_vec());
+        let retried = self.resolve_symbol_input(input, policy)?;
+        Ok((retried, focus_result, focus_warnings))
+    }
+
     pub(crate) fn resolve_graph_symbol_with_focus_retry(
         &self,
         input: &SymbolInput,
@@ -312,21 +341,21 @@ impl ToolRouter {
         include_roots: &[atlas_engine::IncludeRoot],
     ) -> Result<SymbolResolution, String> {
         let qname = symbol_input_qname(input);
-        let resolution = self.resolve_symbol_input(input, policy)?;
-        if !matches!(resolution, SymbolResolution::NotFound { .. }) {
-            return Ok(resolution);
-        }
-
         let selector_file_id = self.resolve_selector_file_id(input);
-        let intent = Some(atlas_engine::QueryIntent::Calls {
+        let intent = atlas_engine::QueryIntent::Calls {
             symbol_name: qname.to_string(),
             file_id: selector_file_id,
             symbol_id: None,
             direction,
             depth,
-        });
-        let _ = self.prepare_focus_query_with_roots(intent, include_roots.to_vec());
-        self.resolve_symbol_input(input, policy)
+        };
+        let (resolution, _, _) = self.resolve_graph_symbol_with_focus_retry_and_intent(
+            input,
+            policy,
+            intent,
+            include_roots,
+        )?;
+        Ok(resolution)
     }
 }
 

@@ -113,17 +113,16 @@ impl SymbolRegistry {
             if self.unowned_callable_scopes.contains(&scope_id) {
                 return None;
             }
-            if let Some(owner) = self.owner_by_scope.get(&scope_id) {
-                if !self
+            if let Some(owner) = self.owner_by_scope.get(&scope_id)
+                && !self
                     .caller_initializers
                     .get(owner)
                     .is_some_and(|initializers| {
                         initializers.start_byte <= range.start_byte
                             && range.end_byte <= initializers.end_byte
                     })
-                {
-                    return Some(*owner);
-                }
+            {
+                return Some(*owner);
             }
             current = self.scope_parents.get(&scope_id).copied();
         }

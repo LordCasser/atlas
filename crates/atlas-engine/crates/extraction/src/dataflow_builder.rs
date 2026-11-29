@@ -100,14 +100,19 @@ impl DataFlowBuilder {
             return Ok(DataFlowResult::default());
         }
 
-        // Collect captures
-        let captures = super::query_helpers::collect_captures(
+        // Collect captures, pruning unrelated sibling AST subtrees in C when
+        // `capture_byte_ranges` is provided (LazyDataflow mode).
+        if matches!(capture_byte_ranges, Some([])) {
+            return Ok(DataFlowResult::default());
+        }
+        let captures = super::query_helpers::collect_captures_in_ranges(
             ctx.ts_lang,
             query_src,
             ctx.root,
             ctx.source_bytes(),
             "dataflow",
             None,
+            capture_byte_ranges,
         )
         .map_err(|failure| {
             use crate::error::ExtractionFailure;
@@ -119,11 +124,9 @@ impl DataFlowBuilder {
             anyhow::Error::new(filled)
         })?;
 
-        // Lazy dataflow: filter captures to requested byte ranges.
+        // Lazy dataflow: keep only captures contained strictly inside the
+        // requested unit byte ranges (exact parity with whole-file filtering).
         let captures: Vec<_> = if let Some(ranges) = capture_byte_ranges {
-            if ranges.is_empty() {
-                return Ok(DataFlowResult::default());
-            }
             captures
                 .into_iter()
                 .filter(|(_, node)| {

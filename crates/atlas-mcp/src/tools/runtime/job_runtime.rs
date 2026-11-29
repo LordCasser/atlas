@@ -18,7 +18,6 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Instant;
 
 use atlas_engine::InvestigationFocus;
 
@@ -42,12 +41,14 @@ impl JobRuntime {
     }
 
     /// Remove query snapshots older than TTL.
+    ///
+    /// Uses `elapsed()` rather than `Instant::now() - Duration` to avoid
+    /// monotonic-clock underflow panics when host uptime is under 5 minutes.
     pub fn prune_expired_snapshots(&self) {
-        let cutoff = Instant::now() - std::time::Duration::from_secs(QUERY_SNAPSHOT_TTL_SECS);
         self.query_snapshots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, s| s.created_at > cutoff);
+            .retain(|_, s| s.created_at.elapsed().as_secs() < QUERY_SNAPSHOT_TTL_SECS);
     }
 
     /// Store a query snapshot, pruning expired entries first.

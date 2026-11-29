@@ -81,13 +81,17 @@ impl ToolRouter {
         let (include_roots, root_warnings) = self.include_roots_from_args(args);
 
         // Resolve both sides with Aggregate policy.
-        let from_resolution = match self.resolve_graph_symbol_with_focus_retry(
-            &from_input,
-            SymbolResolutionPolicy::Aggregate,
-            None,
-            Some(max_depth),
-            &include_roots,
-        ) {
+        let (from_resolution, retry_focus, retry_warnings) = match self
+            .resolve_graph_symbol_with_focus_retry_and_intent(
+                &from_input,
+                SymbolResolutionPolicy::Aggregate,
+                atlas_engine::QueryIntent::Path {
+                    from_name: from_qname.to_string(),
+                    to_name: to_qname.to_string(),
+                    max_depth: Some(max_depth),
+                },
+                &include_roots,
+            ) {
             Ok(r) => r,
             Err(e) => return (e, true),
         };
@@ -154,13 +158,16 @@ impl ToolRouter {
         // Transparent lazy structural: ensure both endpoint files have full
         // structural data before path finding. A cold focus project may lack
         // the intra-file call edges that BFS needs to discover a path.
-        let intent = Some(atlas_engine::QueryIntent::Path {
-            from_name: from_qname.to_string(),
-            to_name: to_qname.to_string(),
-            max_depth: Some(max_depth),
-        });
-        let (focus_result, focus_warnings) =
-            self.prepare_focus_query_with_roots(intent, include_roots);
+        let (focus_result, focus_warnings) = if retry_focus.is_some() {
+            (retry_focus, retry_warnings)
+        } else {
+            let intent = Some(atlas_engine::QueryIntent::Path {
+                from_name: from_qname.to_string(),
+                to_name: to_qname.to_string(),
+                max_depth: Some(max_depth),
+            });
+            self.prepare_focus_query_with_roots(intent, include_roots)
+        };
         let lazy_warnings = focus_warnings;
         // Cache for no-path diagnostics below (used in user-facing messages).
         let has_repo_call_graph = {
@@ -250,9 +257,10 @@ impl ToolRouter {
         ) -> Vec<serde_json::Value> {
             let mut hops: Vec<serde_json::Value> =
                 Vec::with_capacity(path.node_indices.len() + path.edges.len());
-            for i in 0..path.node_indices.len() {
-                let mut node_json =
-                    crate::tools::node_json(store_query, snap, path.node_indices[i], None);
+            let batch_items: Vec<(atlas_engine::NodeIx, Option<&str>)> =
+                path.node_indices.iter().map(|&ix| (ix, None)).collect();
+            let rendered_nodes = crate::tools::batch_node_json(store_query, snap, &batch_items);
+            for (i, mut node_json) in rendered_nodes.into_iter().enumerate() {
                 if include_code {
                     let node = snap.node(path.node_indices[i]);
                     if let Some(src) = store_query.read_symbol_source(&node.symbol_id) {

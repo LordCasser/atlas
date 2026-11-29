@@ -19,6 +19,7 @@
 //! - [`materialize`] — Focus-owned on-demand structural/dataflow ensure stack
 
 pub mod bootstrap;
+pub mod candidate_scanner;
 pub mod edge_policy;
 pub mod engine;
 pub mod focus_graph_builder;

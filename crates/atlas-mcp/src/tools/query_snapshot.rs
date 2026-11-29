@@ -11,6 +11,8 @@ use serde_json::Value;
 
 /// TTL for query snapshots before they expire (default 5 minutes).
 pub(crate) const QUERY_SNAPSHOT_TTL_SECS: u64 = 300;
+/// Maximum tracked symbols/files retained in an active session Investigation.
+const MAX_INVESTIGATION_ITEMS: usize = 64;
 
 /// Snapshot of an MCP tool call, stored for potential `resume_query`.
 #[derive(Debug, Clone)]
@@ -82,6 +84,9 @@ impl InvestigationState {
         match &focus {
             InvestigationFocus::Symbol(sid) => {
                 if !inv.related_symbols.contains(sid) {
+                    if inv.related_symbols.len() >= MAX_INVESTIGATION_ITEMS {
+                        inv.related_symbols.remove(0);
+                    }
                     inv.related_symbols.push(*sid);
                 }
                 inv.desired_capabilities
@@ -91,6 +96,9 @@ impl InvestigationState {
             }
             InvestigationFocus::Position { file_id, .. } => {
                 if !inv.related_files.contains(file_id) {
+                    if inv.related_files.len() >= MAX_INVESTIGATION_ITEMS {
+                        inv.related_files.remove(0);
+                    }
                     inv.related_files.push(*file_id);
                 }
             }
@@ -99,6 +107,9 @@ impl InvestigationState {
                 field_path: _,
             } => {
                 if !inv.related_symbols.contains(struct_sym) {
+                    if inv.related_symbols.len() >= MAX_INVESTIGATION_ITEMS {
+                        inv.related_symbols.remove(0);
+                    }
                     inv.related_symbols.push(*struct_sym);
                 }
                 inv.desired_capabilities

@@ -321,7 +321,7 @@ fn test_prepare_full_index_returns_immediately() {
 fn test_prepare_focus_with_calls_file_id() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::Calls {
         symbol_name: "main".to_string(),
         file_id: Some(file_id),
@@ -402,7 +402,7 @@ fn test_prepare_focus_with_calls_symbol_id() {
 fn test_prepare_focus_returns_precision_and_closure_id() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::Calls {
         symbol_name: "main".to_string(),
         file_id: Some(file_id),
@@ -432,7 +432,7 @@ fn test_prepare_focus_returns_precision_and_closure_id() {
 fn test_prepare_focus_enqueues_background() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::Calls {
         symbol_name: "main".to_string(),
         file_id: Some(file_id),
@@ -440,12 +440,19 @@ fn test_prepare_focus_enqueues_background() {
         direction: None,
         depth: None,
     };
-    let _result = rt.prepare(&intent, Vec::new()).unwrap();
-    // After prepare, the scheduler should have at least one pending job
-    // (the background expansion enqueued at UserFocus priority)
+    let result = rt.prepare(&intent, Vec::new()).unwrap();
+    // After prepare, the scheduler should have enqueued a background expansion
+    // job (which may already have been popped and completed by the Condvar worker).
+    assert_eq!(result.pending_closure_ids.len(), 1);
     assert!(
-        rt.has_pending_jobs(),
-        "scheduler should have pending jobs after prepare() on focus path"
+        rt.has_pending_jobs()
+            || result.job_tracker.as_ref().is_some_and(|t| {
+                t.wait_until_done_or_deadline(
+                    &result.pending_closure_ids,
+                    std::time::Instant::now() + std::time::Duration::from_secs(2),
+                )
+            }),
+        "scheduler should have pending or Condvar-completed background job after prepare() on focus path"
     );
 }
 
@@ -466,7 +473,16 @@ fn semantic_function_prepare_enqueues_dataflow_without_graph_expansion() {
         .unwrap();
 
     assert_eq!(result.pending_closure_ids.len(), 1);
-    assert!(rt.has_pending_jobs());
+    assert!(
+        rt.has_pending_jobs()
+            || result.job_tracker.as_ref().is_some_and(|t| {
+                t.wait_until_done_or_deadline(
+                    &result.pending_closure_ids,
+                    std::time::Instant::now() + std::time::Duration::from_secs(2),
+                )
+            }),
+        "Sync job must be queued or completed by the Condvar-woken background worker"
+    );
     assert_eq!(result.built_files, vec![file_id]);
 }
 
@@ -474,7 +490,7 @@ fn semantic_function_prepare_enqueues_dataflow_without_graph_expansion() {
 fn test_prepare_reuses_existing_hot_region_work() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::Calls {
         symbol_name: "main".to_string(),
         file_id: Some(file_id),
@@ -568,14 +584,14 @@ fn test_memory_hot_region_lru_keeps_recent_region() {
         rt.hot_regions
             .regions
             .iter()
-            .any(|region| region.files.contains(&files[0])),
+            .any(|region| region.core_files.contains(&files[0])),
         "recently touched region must not be evicted"
     );
     assert!(
         !rt.hot_regions
             .regions
             .iter()
-            .any(|region| region.files.contains(&files[1])),
+            .any(|region| region.core_files.contains(&files[1])),
         "oldest shallow untouched region should be evicted first"
     );
 }
@@ -603,7 +619,7 @@ fn test_prepare_after_memory_hot_region_eviction_still_commits_closure() {
         !rt.hot_regions
             .regions
             .iter()
-            .any(|region| region.files.contains(&files[0])),
+            .any(|region| region.core_files.contains(&files[0])),
         "first region should have been evicted from in-memory hot-region state"
     );
 
@@ -661,7 +677,7 @@ fn test_persistent_hot_regions_are_not_lru_evicted() {
 fn test_prepare_focus_with_trace_point() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::TracePoint {
         file_id,
         line: 10,
@@ -749,7 +765,7 @@ fn test_prepare_full_index_returns_no_coverage_counts() {
 fn test_prepare_focus_populates_coverage_counts() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::Calls {
         symbol_name: "main".to_string(),
         file_id: Some(file_id),
@@ -800,7 +816,7 @@ fn test_prepare_focus_coverage_counts_with_symbol_id() {
 fn test_prepare_does_not_enqueue_redundant_recent_closures() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::Calls {
         symbol_name: "main".to_string(),
         file_id: Some(file_id),
@@ -813,11 +829,17 @@ fn test_prepare_does_not_enqueue_redundant_recent_closures() {
     // The single tracked UserFocus expansion is sufficient. Re-enqueuing one
     // Recent closure per foreground file creates hidden N+1 work after tasks
     // reports the query complete.
-    assert!(
-        rt.has_pending_jobs(),
-        "scheduler should have pending jobs after prepare()"
-    );
     assert_eq!(result.pending_closure_ids.len(), 1);
+    assert!(
+        rt.has_pending_jobs()
+            || result.job_tracker.as_ref().is_some_and(|t| {
+                t.wait_until_done_or_deadline(
+                    &result.pending_closure_ids,
+                    std::time::Instant::now() + std::time::Duration::from_secs(2),
+                )
+            }),
+        "scheduler should have pending or Condvar-completed job after prepare()"
+    );
 
     let depths = rt.queue_depths();
     assert_eq!(depths[2], (FocusPriority::Recent, 0));
@@ -850,7 +872,7 @@ fn test_on_file_read_queues_recent_job() {
 fn test_prepare_explore_intent() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::Explore {
         symbol_name: "main".to_string(),
         file_id: Some(file_id),
@@ -875,7 +897,7 @@ fn test_prepare_explore_intent() {
 fn test_prepare_context_intent() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::Context {
         symbol_name: "main".to_string(),
         file_id: Some(file_id),
@@ -895,7 +917,7 @@ fn test_prepare_context_intent() {
 fn test_prepare_trace_variable_intent() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::TraceVariable {
         file_id,
         line: 10,
@@ -1070,7 +1092,7 @@ fn test_scoped_structural_preindex_stays_in_focus() {
 fn test_locate_seed_explore_vs_calls_same_behavior() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
 
     let calls_intent = QueryIntent::Calls {
         symbol_name: "main".to_string(),
@@ -1131,7 +1153,7 @@ fn construction_requires_materialize_no_silent_second_stack() {
 fn calls_direction_incoming_maps_to_callgraph_strategy() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::Calls {
         symbol_name: "test_func".into(),
         direction: Some("incoming".into()),
@@ -1150,7 +1172,7 @@ fn calls_direction_incoming_maps_to_callgraph_strategy() {
 fn calls_direction_outgoing_maps_to_callgraph_strategy() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::Calls {
         symbol_name: "test_func".into(),
         direction: Some("outgoing".into()),
@@ -1169,7 +1191,7 @@ fn calls_direction_outgoing_maps_to_callgraph_strategy() {
 fn calls_direction_none_maps_to_callgraph_strategy() {
     let store = test_store();
     let file_id = insert_file_structural_complete(&store, "src/main.c");
-    let mut rt = test_runtime_focus_mode(store);
+    let mut rt = test_runtime_focus_mode(store.clone());
     let intent = QueryIntent::Calls {
         symbol_name: "test_func".into(),
         direction: None,
@@ -1278,4 +1300,331 @@ fn variable_trace_hot_region_follows_cross_file_dependencies() {
         }
     )));
     assert_eq!(super::iterations_for(&intent, true), 5);
+}
+
+#[test]
+fn foreground_complete_intents_route_expansion_to_warming_not_blocking() {
+    let store = test_store();
+    let file_id = insert_file_structural_complete(&store, "src/main.c");
+    let mut rt = test_runtime_focus_mode(store.clone());
+
+    // SymbolDetail: foreground is complete -> warming only, 0 blocking pending
+    let detail = rt
+        .prepare(
+            &QueryIntent::SymbolDetail {
+                symbol_name: "main".into(),
+                file_id: Some(file_id),
+                symbol_id: None,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(
+        detail.pending_closure_ids.is_empty(),
+        "SymbolDetail must not block on background expansion: {:?}",
+        detail.pending_closure_ids
+    );
+    assert_eq!(detail.warming_closure_ids.len(), 1);
+    assert_eq!(detail.pending_work_count_and_eta_ms().0, 0);
+
+    // TracePoint on a fresh file: foreground is complete -> warming only
+    let trace_file = insert_file_structural_complete(&store, "src/trace.c");
+    let tp = rt
+        .prepare(
+            &QueryIntent::TracePoint {
+                file_id: trace_file,
+                line: 1,
+                column: 1,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(tp.pending_closure_ids.is_empty());
+    assert_eq!(tp.warming_closure_ids.len(), 1);
+
+    // Calls(outgoing, 1-hop) on a fresh file -> warming only
+    let out_file = insert_file_structural_complete(&store, "src/out.c");
+    let out = rt
+        .prepare(
+            &QueryIntent::Calls {
+                symbol_name: "main".into(),
+                file_id: Some(out_file),
+                symbol_id: None,
+                direction: Some("outgoing".into()),
+                depth: None,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(out.pending_closure_ids.is_empty());
+    assert_eq!(out.warming_closure_ids.len(), 1);
+
+    // Calls(incoming) on a fresh file -> MUST remain blocking in pending_closure_ids
+    let in_file = insert_file_structural_complete(&store, "src/in.c");
+    let incoming = rt
+        .prepare(
+            &QueryIntent::Calls {
+                symbol_name: "main".into(),
+                file_id: Some(in_file),
+                symbol_id: None,
+                direction: Some("incoming".into()),
+                depth: None,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(incoming.pending_closure_ids.len(), 1);
+    assert!(incoming.warming_closure_ids.is_empty());
+}
+
+#[test]
+fn locate_seed_manifest_probe_prefers_true_definition_over_consumer() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join("src")).unwrap();
+    // Consumer file with alphabetically earlier name and a call
+    std::fs::write(
+        temp.path().join("src/a_consumer.rs"),
+        "use crate::z_def::TargetConfig;\nfn use_it(c: TargetConfig) {}\n",
+    )
+    .unwrap();
+    // Actual defining file
+    std::fs::write(
+        temp.path().join("src/z_def.rs"),
+        "pub struct TargetConfig { pub enabled: bool }\n",
+    )
+    .unwrap();
+
+    let store = test_store();
+    let m = FocusMaterialize::open(store.clone(), Some(temp.path().to_path_buf()));
+    let mut rt = FocusRuntime::new(store, Some(temp.path().to_path_buf()), m);
+    rt.detect_access_strategy_override = Some(AccessStrategy::Focus);
+
+    let res = rt
+        .prepare(
+            &QueryIntent::SymbolDetail {
+                symbol_name: "TargetConfig".into(),
+                file_id: None,
+                symbol_id: None,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        res.seed_file_id,
+        Some(FileId::generate("src/z_def.rs")),
+        "seed must resolve to defining file, not consumer"
+    );
+    assert!(res.pending_closure_ids.is_empty());
+}
+
+#[test]
+fn semantic_function_runs_foreground_sync_dataflow_on_cold_c_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let file_path = temp.path().join("src/alloc.c");
+    std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file_path,
+        "void free(void *p);\nvoid *malloc(unsigned long n);\nint cleanup_fn(int flag) {\n    void *buf = malloc(16);\n    if (flag) {\n        free(buf);\n        return 1;\n    }\n    free(buf);\n    return 0;\n}\n",
+    )
+    .unwrap();
+
+    let store = test_store();
+    let m = FocusMaterialize::open(store.clone(), Some(temp.path().to_path_buf()));
+    let mut rt = FocusRuntime::new(store.clone(), Some(temp.path().to_path_buf()), m);
+    rt.detect_access_strategy_override = Some(AccessStrategy::Focus);
+
+    let res = rt
+        .prepare(
+            &QueryIntent::SemanticFunction {
+                symbol_name: "cleanup_fn".into(),
+                file_id: None,
+                symbol_id: None,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+
+    assert!(
+        res.pending_closure_ids.is_empty(),
+        "cold C SemanticFunction should complete dataflow/CFG synchronously in foreground: {:?}",
+        res.pending_closure_ids
+    );
+    let syms = store.find_symbols_by_name("cleanup_fn").unwrap();
+    assert_eq!(syms.len(), 1);
+    let cfg_nodes = store.find_cfg_nodes_by_function(&syms[0].id).unwrap();
+    assert!(!cfg_nodes.is_empty(), "CFG must be persisted synchronously");
+}
+
+#[test]
+fn foreground_zero_iteration_closure_resolves_references_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let file_path = temp.path().join("src/single_pass.c");
+    std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file_path,
+        "void helper(void) {}\nvoid caller(void) { helper(); }\n",
+    )
+    .unwrap();
+
+    let store = test_store();
+    let m = FocusMaterialize::open(store.clone(), Some(temp.path().to_path_buf()));
+    let mut rt = FocusRuntime::new(store.clone(), Some(temp.path().to_path_buf()), m);
+    rt.detect_access_strategy_override = Some(AccessStrategy::Focus);
+
+    let res = rt
+        .prepare(
+            &QueryIntent::Calls {
+                symbol_name: "caller".into(),
+                file_id: None,
+                symbol_id: None,
+                direction: Some("outgoing".into()),
+                depth: None,
+            },
+            Vec::new(),
+        )
+        .unwrap();
+
+    let closure_id = res.closure_id.expect("foreground closure_id");
+    // Only 1 call reference (`helper()`) exists -> generation 0 must record 1 row, NOT 2!
+    let count = store.count_reference_resolutions(&closure_id, 0).unwrap();
+    assert_eq!(
+        count, 1,
+        "zero-iteration foreground closure must not run duplicate scoped resolution"
+    );
+}
+
+#[test]
+fn test_hot_region_core_boundary_direction_reflow_and_investigation_warm() {
+    use crate::focus::job_tracker::CompletedJobRegion;
+    use crate::focus::types::RegionCoverage;
+    use std::sync::atomic::Ordering;
+
+    let store = test_store();
+    let f_core = insert_file_structural_complete(&store, "src/core.c");
+    let f_boundary = insert_file_structural_complete(&store, "src/dep.h");
+    let f_expanded = insert_file_structural_complete(&store, "src/caller.c");
+    let f_inv = insert_file_structural_complete(&store, "src/investigated.c");
+
+    let mut rt = test_runtime_focus_mode(store);
+
+    // 1. Outgoing-only region must keep core & boundary strictly disjoint and
+    //    must NOT falsely satisfy an Incoming query.
+    rt.hot_regions.observe_closure(
+        Some(f_core),
+        &[f_core],
+        &[f_boundary],
+        &[],
+        2,
+        RegionCoverage::OUTGOING,
+        0,
+        RegionCoverage::NONE,
+    );
+    assert_eq!(rt.hot_regions.regions.len(), 1);
+    let region = &rt.hot_regions.regions[0];
+    assert!(region.core_files.contains(&f_core));
+    assert!(region.boundary_files.contains(&f_boundary));
+    assert!(!region.boundary_files.contains(&f_core));
+    assert!(!region.core_files.contains(&f_boundary));
+
+    let hit_core = rt.hot_regions.boundary_hit(Some(f_core)).unwrap();
+    assert!(hit_core.covers(2, RegionCoverage::OUTGOING));
+    assert!(
+        !hit_core.covers(1, RegionCoverage::INCOMING),
+        "Outgoing-only region must not suppress an Incoming query"
+    );
+
+    let hit_boundary = rt.hot_regions.boundary_hit(Some(f_boundary)).unwrap();
+    assert!(!hit_boundary.in_core);
+    assert!(
+        !hit_boundary.covers(1, RegionCoverage::OUTGOING),
+        "boundary-only file hit must still promote to core before suppressing work"
+    );
+
+    // 2. Completed background job reflow merges new core & boundary files,
+    //    promotes `f_boundary` out of `boundary_files` into `core_files`, and
+    //    unions INCOMING coverage.
+    rt.job_tracker.record_completed_region(CompletedJobRegion {
+        seed_file_id: Some(f_core),
+        core_files: vec![f_core, f_boundary, f_expanded],
+        boundary_files: vec![f_boundary], // already in core -> must stay disjoint
+        coverage_mask: RegionCoverage::INCOMING,
+        depth: 3,
+    });
+    rt.drain_completed_hot_regions();
+
+    let region = &rt.hot_regions.regions[0];
+    assert!(region.core_files.contains(&f_boundary));
+    assert!(region.core_files.contains(&f_expanded));
+    assert!(
+        !region.boundary_files.contains(&f_boundary),
+        "promoted file must be removed from boundary_files"
+    );
+    let hit_after = rt.hot_regions.boundary_hit(Some(f_expanded)).unwrap();
+    assert!(hit_after.covers(3, RegionCoverage::OUTGOING.union(RegionCoverage::INCOMING)));
+
+    // 3. Investigation warming enqueues low-priority `Recent` job when started
+    //    and deduplicates repeated updates for the same file.
+    rt.started.store(true, Ordering::SeqCst);
+    rt.warm_investigation_files(&[f_inv]);
+    let recent_after_first = rt
+        .queue_depths()
+        .into_iter()
+        .find(|(p, _)| *p == FocusPriority::Recent)
+        .map(|(_, c)| c)
+        .unwrap_or(0);
+    assert_eq!(recent_after_first, 1);
+
+    rt.warm_investigation_files(&[f_inv]);
+    let recent_after_dup = rt
+        .queue_depths()
+        .into_iter()
+        .find(|(p, _)| *p == FocusPriority::Recent)
+        .map(|(_, c)| c)
+        .unwrap_or(0);
+    assert_eq!(
+        recent_after_dup, 1,
+        "duplicate investigation warming must be deduplicated"
+    );
+}
+
+#[test]
+fn explore_required_coverage_matches_strategies_for_hot_region_reuse() {
+    use crate::focus::runtime::required_region_coverage;
+    use crate::focus::types::RegionCoverage;
+
+    let store = test_store();
+    let mut rt = test_runtime_focus_mode(store);
+    let seed_file = FileId::generate("io_uring/io_uring.c");
+
+    let explore_intent = QueryIntent::Explore {
+        symbol_name: "io_submit_sqes".to_string(),
+        file_id: Some(seed_file),
+        symbol_id: None,
+    };
+    let required = required_region_coverage(&explore_intent);
+    assert_eq!(
+        required,
+        RegionCoverage::OUTGOING.union(RegionCoverage::INCOMING),
+        "Explore coverage must match strategies_for(Explore) (CallGraph Both, without TypeGraph)"
+    );
+
+    // Record a completed Explore closure (depth 2, OUTGOING | INCOMING).
+    rt.hot_regions.observe_closure(
+        Some(seed_file),
+        &[seed_file],
+        &[],
+        &[],
+        2,
+        RegionCoverage::OUTGOING.union(RegionCoverage::INCOMING),
+        0,
+        RegionCoverage::NONE,
+    );
+    let hit = rt
+        .hot_regions
+        .boundary_hit(Some(seed_file))
+        .expect("seed file should hit recorded hot region");
+    assert!(
+        hit.covers(2, required),
+        "repeat Explore at depth 2 must hit HotRegionTracker instead of re-expanding"
+    );
 }

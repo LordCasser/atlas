@@ -75,8 +75,9 @@ pub enum SymbolInput {
 pub struct SymbolSelector {
     /// Fully qualified symbol name (required).
     pub qualified_name: String,
-    /// Project-relative file path hint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Project-relative file path hint. Accepts `"file"` as a deserialization
+    /// alias so selectors copied from `search`/`calls` hits work seamlessly.
+    #[serde(default, alias = "file", skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
     /// 1-based line number hint.
     #[serde(default, skip_serializing_if = "Option::is_none")]

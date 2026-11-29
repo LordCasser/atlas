@@ -200,6 +200,29 @@ fn test_trace_schema_has_oneof() {
     }
 }
 
+#[test]
+fn test_lifecycle_and_branch_diff_schemas_have_oneof() {
+    let tools = atlas_mcp::make_all_tools();
+    for tool_name in ["lifecycle", "branch_diff"] {
+        let tool = find_tool(&tools, tool_name);
+        let oneof = get_oneof_for_param(tool, "symbol");
+        assert_oneof_has_string_and_object(oneof);
+    }
+}
+
+#[test]
+fn test_symbol_selector_accepts_file_alias() {
+    let parsed: SymbolSelector = serde_json::from_value(serde_json::json!({
+        "qualified_name": "io_submit_sqes",
+        "file": "io_uring/io_uring.c",
+        "line": 2022
+    }))
+    .expect("SymbolSelector must accept 'file' alias for 'file_path'");
+    assert_eq!(parsed.qualified_name, "io_submit_sqes");
+    assert_eq!(parsed.file_path.as_deref(), Some("io_uring/io_uring.c"));
+    assert_eq!(parsed.line, Some(2022));
+}
+
 // ===========================================================================
 // Resolution / round-trip / aggregation / fault-tolerance tests
 // ===========================================================================

@@ -499,7 +499,7 @@ fn missing_or_changed_inputs_and_inexact_positions_cannot_borrow_symbols() {
     inputs.insert("sample.cpp".into(), "changed".into());
     let report = associate_compiler_calls(
         &store,
-        &[observation.clone()],
+        std::slice::from_ref(&observation),
         &inputs,
         Path::new("."),
         &mut || false,
@@ -510,7 +510,7 @@ fn missing_or_changed_inputs_and_inexact_positions_cannot_borrow_symbols() {
     inputs.clear();
     let report = associate_compiler_calls(
         &store,
-        &[observation.clone()],
+        std::slice::from_ref(&observation),
         &inputs,
         Path::new("."),
         &mut || false,
@@ -589,7 +589,7 @@ fn selected_declarations_survive_missing_definitions_without_guessing_a_body() {
     let inputs = BTreeMap::from([("sample.cpp".into(), hash)]);
     let report = associate_compiler_calls(
         &store,
-        &[observation.clone()],
+        std::slice::from_ref(&observation),
         &inputs,
         root.path(),
         &mut || false,

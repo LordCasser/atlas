@@ -1,18 +1,36 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Instant;
 
 use types::FileId;
+
+use super::types::RegionCoverage;
+
+/// Summary of a completed background closure pushed back to `HotRegionTracker`
+/// so hot-region membership, boundaries, and direction coverage reflect actual
+/// background work rather than only foreground seeds.
+#[derive(Debug, Clone)]
+pub struct CompletedJobRegion {
+    pub seed_file_id: Option<FileId>,
+    pub core_files: Vec<FileId>,
+    pub boundary_files: Vec<FileId>,
+    pub coverage_mask: RegionCoverage,
+    pub depth: u32,
+}
 
 /// Tracks completion and graph-refresh publication for background focus jobs.
 ///
 /// Shared between [`FocusRuntime`] (which submits job IDs) and
 /// [`FocusScheduler`] (which reports completions). Enables the MCP
 /// layer to detect when all pending background work for a query
-/// has finished (terminal state) versus when polling is still needed.
+/// has finished (terminal state) versus when polling is still needed,
+/// and wakes waiters immediately via a [`Condvar`].
 #[derive(Debug)]
 pub struct JobTracker {
     /// Terminal jobs. `None` means success; `Some` retains the failure reason.
     terminal: Mutex<HashMap<String, Option<String>>>,
+    /// Broadcasts whenever any job reaches a terminal state.
+    notify: Condvar,
     /// Files materialized by each background closure.
     built_files: Mutex<HashMap<String, Vec<FileId>>>,
     /// Materialized files not yet handed to the graph refresh consumer.
@@ -23,6 +41,9 @@ pub struct JobTracker {
     /// Recorded build durations (in milliseconds) for completed jobs,
     /// used to compute ETA for pending jobs.
     build_times: Mutex<Vec<u64>>,
+    /// Completed background region summaries queued for reflow into
+    /// `HotRegionTracker`.
+    completed_regions: Mutex<Vec<CompletedJobRegion>>,
 }
 
 impl JobTracker {
@@ -30,9 +51,11 @@ impl JobTracker {
     pub fn new() -> Self {
         Self {
             terminal: Mutex::new(HashMap::new()),
+            notify: Condvar::new(),
             built_files: Mutex::new(HashMap::new()),
             pending_refresh_files: Mutex::new(HashSet::new()),
             build_times: Mutex::new(Vec::new()),
+            completed_regions: Mutex::new(Vec::new()),
         }
     }
 
@@ -41,18 +64,40 @@ impl JobTracker {
     /// Called by [`FocusScheduler`] after a background job finishes.
     /// Idempotent — duplicate calls for the same ID are harmless.
     pub fn mark_done(&self, job_id: &str) {
-        self.terminal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(job_id.to_string(), None);
+        let mut terminal = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+        terminal.insert(job_id.to_string(), None);
+        self.notify.notify_all();
     }
 
     /// Record a terminal failure so polling converges without losing cause.
     pub fn mark_failed(&self, job_id: &str, reason: impl Into<String>) {
-        self.terminal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(job_id.to_string(), Some(reason.into()));
+        let mut terminal = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+        terminal.insert(job_id.to_string(), Some(reason.into()));
+        self.notify.notify_all();
+    }
+
+    /// Block on [`Condvar`] until all `job_ids` reach a terminal state or
+    /// `deadline` elapses. Returns `true` if all jobs finished before `deadline`.
+    pub fn wait_until_done_or_deadline(&self, job_ids: &[String], deadline: Instant) -> bool {
+        if job_ids.is_empty() {
+            return true;
+        }
+        let mut terminal = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+        while !job_ids.iter().all(|id| terminal.contains_key(id)) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, wait_res) = self
+                .notify
+                .wait_timeout(terminal, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            terminal = guard;
+            if wait_res.timed_out() {
+                return job_ids.iter().all(|id| terminal.contains_key(id));
+            }
+        }
+        true
     }
 
     pub fn record_built_files(&self, job_id: &str, files: impl IntoIterator<Item = FileId>) {
@@ -94,6 +139,24 @@ impl JobTracker {
             .unwrap_or_else(|e| e.into_inner())
             .drain()
             .collect()
+    }
+
+    /// Record a completed background closure summary for hot-region reflow.
+    pub fn record_completed_region(&self, region: CompletedJobRegion) {
+        self.completed_regions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(region);
+    }
+
+    /// Drain all completed background region summaries queued since the last
+    /// hot-region merge.
+    pub fn take_completed_regions(&self) -> Vec<CompletedJobRegion> {
+        let mut guard = self
+            .completed_regions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
     }
 
     pub fn failures_for(&self, job_ids: &[String]) -> Vec<(String, String)> {
@@ -321,6 +384,29 @@ mod tests {
         assert_eq!(
             tracker.failures_for(&["job-1".into()]),
             vec![("job-1".into(), "closure build failed".into())]
+        );
+    }
+
+    #[test]
+    fn condvar_wait_wakes_immediately_when_job_completes() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let tracker = Arc::new(JobTracker::new());
+        let bg = Arc::clone(&tracker);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            bg.mark_done("job-fast");
+        });
+
+        let start = Instant::now();
+        let done = tracker
+            .wait_until_done_or_deadline(&["job-fast".into()], start + Duration::from_secs(2));
+        assert!(done);
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "Condvar wait should wake promptly, took {:?}",
+            start.elapsed()
         );
     }
 }

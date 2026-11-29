@@ -59,6 +59,14 @@ impl ImportResolver {
         }
     }
 
+    /// Clear memoized import lookups so newly materialized files in the store
+    /// are visible to subsequent closure expansion iterations.
+    pub fn clear_caches(&self) {
+        self.qname_cache.lock().unwrap().clear();
+        self.reexport_cache.lock().unwrap().clear();
+        self.module_path_cache.lock().unwrap().clear();
+    }
+
     /// Resolve an import definition into candidate symbols.
     pub fn resolve_import(&self, import: &ImportDef) -> anyhow::Result<Vec<SymbolDef>> {
         let _span = tracing::debug_span!(target: "atlas_resolve",

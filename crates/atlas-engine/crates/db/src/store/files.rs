@@ -1,5 +1,7 @@
 //! File CRUD: insert, query, delete files and their associated data.
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{OptionalExtension, params};
 use types::*;
 
@@ -91,6 +93,43 @@ impl Store {
             Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
+    }
+
+    /// Fetch file records for a bounded set of `file_ids` in chunked `IN`
+    /// queries, avoiding full-table `list_files()` scans during incremental
+    /// graph refreshes.
+    pub fn find_files_by_ids(
+        &self,
+        file_ids: &[FileId],
+    ) -> anyhow::Result<HashMap<FileId, FileInfo>> {
+        if file_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        const CHUNK_SIZE: usize = 400;
+        let mut unique = HashSet::with_capacity(file_ids.len());
+        let deduped: Vec<FileId> = file_ids
+            .iter()
+            .copied()
+            .filter(|fid| unique.insert(*fid))
+            .collect();
+
+        let conn = self.lock_read();
+        let mut result = HashMap::with_capacity(deduped.len());
+        for chunk in deduped.chunks(CHUNK_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT file_id, path, language, content_hash, status
+                 FROM files WHERE file_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(rusqlite::params_from_iter(chunk.iter()), row_to_file_info)?;
+            for row in rows {
+                let info = row?;
+                result.insert(info.file_id, info);
+            }
+        }
+        Ok(result)
     }
 
     /// List all indexed files.

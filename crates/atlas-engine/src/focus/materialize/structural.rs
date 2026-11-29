@@ -12,32 +12,36 @@
 //!     │
 //!     v
 //! LazyStructuralService  (implementation type name; Focus-owned)
-//!     ├─ CandidateProvider  (pluggable: FTS5 + ripgrep by default)
+//!     ├─ CandidateProvider  (pluggable: FTS5 + in-process SIMD/TokenBloom by default)
 //!     └─ StructuralLoader   (re-extract + re-resolve + rebuild edges)
 //! ```
 
-use std::io::BufRead;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use db::{ClaimResult, DiscoveredFile, Store};
+#[cfg(test)]
+use db::DiscoveredFile;
+use db::{ClaimResult, Store};
 use extraction::{CancelCheck, ExtractionMode, create_frontend, extract_file_with_mode};
+use rayon::prelude::*;
 use types::ids::FileId;
 use types::structs::AnswerQuality;
-use types::{FileInfo, Language, ParseStatus, layer, status};
+use types::{FileFacts, FileInfo, Language, ParseStatus, layer, status};
+
+use crate::focus::candidate_scanner::{CandidateScanMode, CandidateScanRequest, scan_candidates};
 
 /// Maximum candidate files to consider for lazy structural loading.
 const MAX_CANDIDATE_FILES: usize = 10;
 
-/// Maximum time to spend asking ripgrep for lazy candidates.
+/// Maximum time to spend scanning files in-process for lazy candidates.
 ///
 /// Large repositories such as the Linux kernel can contain tens of thousands
 /// of source files. Candidate discovery must be bounded independently from
-/// extraction so a broad query never waits for ripgrep to scan the full tree.
-const RG_CANDIDATE_TIMEOUT_MS: u64 = 1_500;
+/// extraction so a broad query never waits indefinitely.
+const CANDIDATE_SCAN_TIMEOUT_MS: u64 = 1_500;
 
 /// Wall-clock guard for a single lazy structural invocation (milliseconds).
 ///
@@ -59,14 +63,24 @@ const LAZY_STRUCTURAL_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Pluggable strategy for discovering which files need structural extraction.
 ///
 /// The default implementation queries the `symbols` table (FTS5) and falls
-/// back to `ripgrep` when no indexed symbols match.  Alternative providers
-/// could use `compile_commands.json`, ctags indexes, or custom heuristics.
+/// back to the pure-Rust in-process `TokenBloom` + SIMD scanner when no
+/// indexed symbols match.
 pub trait CandidateProvider: Send + Sync {
     /// Find files that likely contain a definition of `name`.
     fn candidates_for_symbol(&self, name: &str) -> Result<Vec<FileId>>;
 
     /// Find files that may reference `name`.
     fn candidates_for_references(&self, name: &str) -> Result<Vec<FileId>>;
+
+    /// Find files that may reference `name`, prioritizing files near
+    /// `preferred_path` (same directory / subsystem) ahead of unrelated trees.
+    fn candidates_for_references_near(
+        &self,
+        name: &str,
+        _preferred_path: Option<&str>,
+    ) -> Result<Vec<FileId>> {
+        self.candidates_for_references(name)
+    }
 
     /// Find files matching the given path pattern.
     ///
@@ -82,7 +96,7 @@ pub trait CandidateProvider: Send + Sync {
     }
 }
 
-/// Default candidate provider: FTS5 on symbols table + ripgrep fallback.
+/// Default candidate provider: FTS5 on symbols table + in-process SIMD/TokenBloom fallback.
 pub struct DefaultCandidateProvider {
     store: Arc<Store>,
     project_root: Option<PathBuf>,
@@ -104,8 +118,8 @@ impl CandidateProvider for DefaultCandidateProvider {
         if !candidates.is_empty() {
             return Ok(candidates);
         }
-        // 2. Fallback: bounded ripgrep
-        self.candidates_from_ripgrep(name, None)
+        // 2. Fallback: pure in-process L0 + TokenBloom + Rayon SIMD scan
+        self.candidates_from_inprocess_scan(name, None, None, CandidateScanMode::Definitions)
     }
 
     fn candidates_for_path(&self, path: &str) -> Result<Vec<FileId>> {
@@ -123,7 +137,20 @@ impl CandidateProvider for DefaultCandidateProvider {
     }
 
     fn candidates_for_references(&self, name: &str) -> Result<Vec<FileId>> {
-        self.candidates_from_ripgrep(name, None)
+        self.candidates_from_inprocess_scan(name, None, None, CandidateScanMode::References)
+    }
+
+    fn candidates_for_references_near(
+        &self,
+        name: &str,
+        preferred_path: Option<&str>,
+    ) -> Result<Vec<FileId>> {
+        self.candidates_from_inprocess_scan(
+            name,
+            None,
+            preferred_path,
+            CandidateScanMode::References,
+        )
     }
 }
 
@@ -140,31 +167,32 @@ impl DefaultCandidateProvider {
         Ok(file_ids)
     }
 
-    fn candidates_from_ripgrep(&self, name: &str, scope: Option<&str>) -> Result<Vec<FileId>> {
-        let project_root = match &self.project_root {
-            Some(r) => r.clone(),
-            None => return Ok(Vec::new()),
+    fn candidates_from_inprocess_scan(
+        &self,
+        name: &str,
+        scope: Option<&str>,
+        preferred_path: Option<&str>,
+        mode: CandidateScanMode,
+    ) -> Result<Vec<FileId>> {
+        let Some(project_root) = &self.project_root else {
+            return Ok(Vec::new());
         };
-
-        let mut paths = run_rg_candidate_paths(&project_root, name, scope, true)?;
-        if paths.is_empty() {
-            paths = run_rg_candidate_paths(&project_root, name, scope, false)?;
-        }
-
-        let mut file_ids = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for line in paths {
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(file_id) =
-                resolve_or_inventory_candidate(&self.store, &project_root, &line)?
-                && seen.insert(file_id)
-            {
-                file_ids.push(file_id);
-            }
-        }
-        Ok(file_ids)
+        let out = scan_candidates(
+            &self.store,
+            project_root,
+            &CandidateScanRequest {
+                query: name,
+                scope,
+                language: None,
+                preferred_path,
+                mode,
+                max_candidates: MAX_CANDIDATE_FILES,
+                timeout: Duration::from_millis(CANDIDATE_SCAN_TIMEOUT_MS),
+                cancel: None,
+                seed_inventory_if_empty: true,
+            },
+        )?;
+        Ok(out.hits.into_iter().map(|h| h.file_id).collect())
     }
 }
 
@@ -215,24 +243,43 @@ pub struct EnsureStructuralResult {
 pub struct LazyStructuralService {
     store: Arc<Store>,
     project_root: Option<PathBuf>,
+    /// Canonicalized `project_root`, computed once to avoid repeated `canonicalize`
+    /// syscalls on every extracted file.
+    canonical_project_root: Option<PathBuf>,
+    /// Memoized `(file_id -> content_hash)` entries whose type ranges have
+    /// already been verified (or freshly extracted in this process), eliminating
+    /// repeated disk reads on valid single-line type declarations.
+    verified_type_ranges: Arc<Mutex<HashMap<FileId, String>>>,
     pub(crate) candidate_provider: Box<dyn CandidateProvider>,
 }
 
 impl Clone for LazyStructuralService {
-    /// Clone shares store/root; rebuilds the default candidate provider.
-    /// Custom test providers are not preserved (scheduler/thread clones use defaults).
+    /// Clone shares store/root and verified-range memo; rebuilds the default
+    /// candidate provider. Custom test providers are not preserved.
     fn clone(&self) -> Self {
-        Self::new(self.store.clone(), self.project_root.clone())
+        let provider = DefaultCandidateProvider::new(self.store.clone(), self.project_root.clone());
+        Self {
+            store: self.store.clone(),
+            project_root: self.project_root.clone(),
+            canonical_project_root: self.canonical_project_root.clone(),
+            verified_type_ranges: Arc::clone(&self.verified_type_ranges),
+            candidate_provider: Box::new(provider),
+        }
     }
 }
 
 impl LazyStructuralService {
     /// Create a service with the default candidate provider.
     pub fn new(store: Arc<Store>, project_root: Option<PathBuf>) -> Self {
+        let canonical_project_root = project_root
+            .as_ref()
+            .and_then(|root| root.canonicalize().ok());
         let provider = DefaultCandidateProvider::new(store.clone(), project_root.clone());
         Self {
             store,
             project_root,
+            canonical_project_root,
+            verified_type_ranges: Arc::new(Mutex::new(HashMap::new())),
             candidate_provider: Box::new(provider),
         }
     }
@@ -252,7 +299,16 @@ impl LazyStructuralService {
     }
 
     pub(crate) fn candidate_files_referencing(&self, name: &str) -> Result<Vec<FileId>> {
-        self.candidate_provider.candidates_for_references(name)
+        self.candidate_files_referencing_near(name, None)
+    }
+
+    pub(crate) fn candidate_files_referencing_near(
+        &self,
+        name: &str,
+        preferred_path: Option<&str>,
+    ) -> Result<Vec<FileId>> {
+        self.candidate_provider
+            .candidates_for_references_near(name, preferred_path)
     }
 
     /// Create a service with a custom candidate provider (for testing only).
@@ -262,9 +318,14 @@ impl LazyStructuralService {
         project_root: Option<PathBuf>,
         provider: Box<dyn CandidateProvider>,
     ) -> Self {
+        let canonical_project_root = project_root
+            .as_ref()
+            .and_then(|root| root.canonicalize().ok());
         Self {
             store,
             project_root,
+            canonical_project_root,
+            verified_type_ranges: Arc::new(Mutex::new(HashMap::new())),
             candidate_provider: provider,
         }
     }
@@ -398,6 +459,18 @@ impl LazyStructuralService {
         self.ensure_structural_for_files_impl(&[*file_id], token, false)
     }
 
+    /// Ensure structural facts for a batch of files owned by a focus closure.
+    /// Runs tree-sitter extraction in parallel via Rayon and persists each
+    /// batch in a single SQLite transaction without triggering repo-wide
+    /// incremental resolution.
+    pub fn ensure_structural_for_files_in_closure(
+        &self,
+        file_ids: &[FileId],
+        token: Option<&dyn CancelCheck>,
+    ) -> Result<EnsureStructuralResult> {
+        self.ensure_structural_for_files_impl(file_ids, token, false)
+    }
+
     /// Ensure a bounded set of files has structural facts.
     ///
     /// Query frontends use this when the user has narrowed work to a specific
@@ -450,27 +523,26 @@ impl LazyStructuralService {
             return Ok(true);
         };
 
-        let type_symbols: Vec<_> = self
-            .store
-            .find_symbols_by_file(&file.file_id)?
-            .into_iter()
-            .filter(|symbol| {
-                matches!(
-                    symbol.kind,
-                    types::SymbolKind::Class
-                        | types::SymbolKind::Struct
-                        | types::SymbolKind::Interface
-                        | types::SymbolKind::Trait
-                        | types::SymbolKind::Enum
-                ) && symbol.range.start_line >= symbol.range.end_line
-            })
-            .collect();
-        if type_symbols.is_empty() {
+        if let Ok(cache) = self.verified_type_ranges.lock()
+            && cache
+                .get(&file.file_id)
+                .is_some_and(|cached_hash| cached_hash == &file.content_hash)
+        {
             return Ok(true);
         }
-        if type_symbols
+
+        let suspicious_lines = self
+            .store
+            .find_single_line_or_inverted_type_symbol_lines(&file.file_id)?;
+        if suspicious_lines.is_empty() {
+            if let Ok(mut cache) = self.verified_type_ranges.lock() {
+                cache.insert(file.file_id, file.content_hash.clone());
+            }
+            return Ok(true);
+        }
+        if suspicious_lines
             .iter()
-            .any(|symbol| symbol.range.start_line > symbol.range.end_line)
+            .any(|(start_line, end_line)| start_line > end_line)
         {
             return Ok(false);
         }
@@ -488,8 +560,8 @@ impl LazyStructuralService {
             .text;
         let lines: Vec<_> = source.lines().collect();
 
-        for symbol in type_symbols {
-            let Some(line) = lines.get(symbol.range.start_line as usize) else {
+        for (start_line, _end_line) in suspicious_lines {
+            let Some(line) = lines.get(start_line as usize) else {
                 return Ok(false);
             };
             let open_count = line.bytes().filter(|byte| *byte == b'{').count();
@@ -500,13 +572,16 @@ impl LazyStructuralService {
             if open_count == 0 && !line.trim_end().ends_with(';') {
                 let next_code_line = lines
                     .iter()
-                    .skip(symbol.range.start_line as usize + 1)
+                    .skip(start_line as usize + 1)
                     .map(|line| line.trim())
                     .find(|line| !line.is_empty());
                 if next_code_line.is_some_and(|line| line.starts_with('{')) {
                     return Ok(false);
                 }
             }
+        }
+        if let Ok(mut cache) = self.verified_type_ranges.lock() {
+            cache.insert(file.file_id, file.content_hash.clone());
         }
         Ok(true)
     }
@@ -575,25 +650,106 @@ impl LazyStructuralService {
             failed_files: vec![],
         };
 
-        for file_id in file_ids {
+        let mut seen = HashSet::with_capacity(file_ids.len());
+        let mut pending_files = Vec::new();
+        for &file_id in file_ids {
+            if !seen.insert(file_id) {
+                continue;
+            }
             if start.elapsed().as_millis() > LAZY_STRUCTURAL_LOOP_GUARD_MS as u128 {
                 result.budget_exceeded = true;
                 break;
             }
-            if self.has_resolution_symbols_layer(file_id)? {
+            if self.has_resolution_symbols_layer(&file_id)? {
                 result.files_cached += 1;
-                result.cached_file_ids.push(*file_id);
+                result.cached_file_ids.push(file_id);
                 continue;
             }
-            match self.reindex_file_resolution_symbols(file_id) {
-                Ok(()) => {
-                    result.files_built += 1;
-                    result.built_file_ids.push(*file_id);
-                }
+            match self.file_info_for_lazy(&file_id) {
+                Ok(info) => pending_files.push((file_id, info)),
                 Err(e) => {
                     let reason = format!("{e:#}");
                     tracing::warn!("Lazy resolution_symbols failed for {:?}: {reason}", file_id);
-                    result.failed_files.push((*file_id, reason));
+                    result.failed_files.push((file_id, reason));
+                }
+            }
+        }
+
+        if pending_files.len() == 1 {
+            let (file_id, info) = &pending_files[0];
+            if start.elapsed().as_millis() > LAZY_STRUCTURAL_LOOP_GUARD_MS as u128 {
+                result.budget_exceeded = true;
+            } else {
+                match self.extract_resolution_symbols_facts(info) {
+                    Ok(facts) => {
+                        self.store.upsert_resolution_symbols(file_id, &facts)?;
+                        tracing::info!(
+                            "Lazy resolution_symbols: {} ({} symbols)",
+                            info.path,
+                            facts.symbol_count()
+                        );
+                        result.files_built += 1;
+                        result.built_file_ids.push(*file_id);
+                    }
+                    Err(e) => {
+                        let reason = format!("{e:#}");
+                        tracing::warn!(
+                            "Lazy resolution_symbols failed for {:?}: {reason}",
+                            file_id
+                        );
+                        result.failed_files.push((*file_id, reason));
+                    }
+                }
+            }
+        } else if pending_files.len() > 1 {
+            let chunk_size = rayon::current_num_threads().clamp(4, 16);
+            let canonical_root = self.canonical_project_root_resolved();
+            let project_root = self.project_root.as_deref();
+            for chunk in pending_files.chunks(chunk_size) {
+                if start.elapsed().as_millis() > LAZY_STRUCTURAL_LOOP_GUARD_MS as u128 {
+                    result.budget_exceeded = true;
+                    break;
+                }
+                let outcomes: Vec<(FileId, String, Result<FileFacts>)> = chunk
+                    .par_iter()
+                    .map(|(file_id, info)| {
+                        let extracted = extract_resolution_symbols_facts_pure(
+                            info,
+                            project_root,
+                            canonical_root.as_deref(),
+                        );
+                        (*file_id, info.path.clone(), extracted)
+                    })
+                    .collect();
+
+                let mut batch_facts = Vec::with_capacity(outcomes.len());
+                for (file_id, path, outcome) in outcomes {
+                    match outcome {
+                        Ok(facts) => {
+                            tracing::info!(
+                                "Lazy resolution_symbols: {} ({} symbols)",
+                                path,
+                                facts.symbol_count()
+                            );
+                            batch_facts.push(facts);
+                        }
+                        Err(e) => {
+                            let reason = format!("{e:#}");
+                            tracing::warn!(
+                                "Lazy resolution_symbols failed for {:?}: {reason}",
+                                file_id
+                            );
+                            result.failed_files.push((file_id, reason));
+                        }
+                    }
+                }
+
+                if !batch_facts.is_empty() {
+                    self.store.upsert_resolution_symbols_batch(&batch_facts)?;
+                    for facts in &batch_facts {
+                        result.files_built += 1;
+                        result.built_file_ids.push(facts.file.file_id);
+                    }
                 }
             }
         }
@@ -611,58 +767,13 @@ impl LazyStructuralService {
         Ok(result)
     }
 
-    /// Re-extract a single file with ResolutionSymbols mode.
-    fn reindex_file_resolution_symbols(&self, file_id: &FileId) -> Result<()> {
-        let file_info = self.file_info_for_lazy(file_id)?;
-        let frontend = create_frontend(file_info.language).ok_or_else(|| {
-            anyhow::anyhow!("frontend not available for {:?}", file_info.language)
-        })?;
-        let resolved_path = self.resolve_file_path(&file_info.path);
-        // Security: ensure path is within project root.
-        if let Some(root) = &self.project_root {
-            let canonical_root = root.canonicalize().with_context(|| {
-                format!("failed to canonicalize project root {}", root.display())
-            })?;
-            let canonical_file = resolved_path
-                .canonicalize()
-                .with_context(|| format!("failed to canonicalize {}", resolved_path.display()))?;
-            anyhow::ensure!(
-                canonical_file.starts_with(&canonical_root),
-                "path traversal detected: {} is outside project root {}",
-                canonical_file.display(),
-                canonical_root.display()
-            );
-        }
-        let src = workspace::read_source(&resolved_path)
-            .with_context(|| format!("failed to read {}", resolved_path.display()))?;
-        let source = src.text;
-        let content_hash = src.file_hash;
-
-        // Post-extract hooks (EXPORT_SYMBOL etc.) run inside extract_file_with_mode.
-        // ResolutionSymbols persistence: exported flag on symbols is written;
-        // initcall edges / syscall diagnostics are not (no raw_edges write).
-        let facts = extract_file_with_mode(
-            &frontend,
-            *file_id,
-            std::path::Path::new(&file_info.path),
-            &source,
-            &content_hash,
-            ExtractionMode::ResolutionSymbols,
-            &(),
-        )?;
-
-        // Non-destructive upsert: writes symbols, scopes, and imports
-        // without destroying existing structural data or invalidating
-        // cross-file resolved references.  Safe when structural layer
-        // already exists on this file.
-        self.store.upsert_resolution_symbols(file_id, &facts)?;
-
-        tracing::info!(
-            "Lazy resolution_symbols: {} ({} symbols)",
-            file_info.path,
-            facts.symbol_count()
-        );
-        Ok(())
+    fn extract_resolution_symbols_facts(&self, file_info: &FileInfo) -> Result<FileFacts> {
+        let canonical_root = self.canonical_project_root_resolved();
+        extract_resolution_symbols_facts_pure(
+            file_info,
+            self.project_root.as_deref(),
+            canonical_root.as_deref(),
+        )
     }
 
     // ── Internal ────────────────────────────────────────────────────────
@@ -698,60 +809,211 @@ impl LazyStructuralService {
             failed_files: vec![],
         };
 
-        for file_id in file_ids {
-            if start.elapsed().as_millis() > LAZY_STRUCTURAL_LOOP_GUARD_MS as u128 {
-                result.budget_exceeded = true;
-                break;
-            }
-            if self.has_structural_layer(file_id)? {
-                result.files_cached += 1;
-                result.cached_file_ids.push(*file_id);
-                continue;
-            }
-            if self.store.get_file(file_id)?.is_none()
-                && self.store.find_file_inventory_by_id(file_id)?.is_none()
-            {
-                result.failed_files.push((
-                    *file_id,
-                    format!("file not found in files or inventory: {file_id:?}"),
-                ));
-                continue;
-            }
-            if self.store.get_file(file_id)?.is_none() {
-                let file_info = self.file_info_for_lazy(file_id)?;
-                self.store.upsert_file(&file_info)?;
-            }
-            let job_id = match self.store.claim_file_extraction_job(
-                file_id,
-                layer::STRUCTURAL,
-                None,
-                None,
-                None,
-            )? {
-                ClaimResult::Claimed { job_id } => job_id,
-                ClaimResult::AlreadyBuilding { job_id } => {
-                    result.files_pending += 1;
-                    result.pending_job_ids.push(job_id);
-                    continue;
-                }
-            };
-            match self.reindex_file_structural(file_id, token) {
-                Ok(ReindexOutcome::Built) => {
-                    self.store.complete_extraction_job(&job_id)?;
-                    result.files_built += 1;
-                    result.built_file_ids.push(*file_id);
-                }
-                Ok(ReindexOutcome::Cancelled) => {
-                    self.store
-                        .fail_extraction_job(&job_id, "structural extraction budget exceeded")?;
+        let mut seen = HashSet::with_capacity(file_ids.len());
+        let unique_ids: Vec<FileId> = file_ids
+            .iter()
+            .copied()
+            .filter(|fid| seen.insert(*fid))
+            .collect();
+
+        if unique_ids.len() <= 1 {
+            for file_id in &unique_ids {
+                if start.elapsed().as_millis() > LAZY_STRUCTURAL_LOOP_GUARD_MS as u128 {
                     result.budget_exceeded = true;
                     break;
                 }
-                Err(e) => {
-                    let reason = format!("{e:#}");
-                    self.store.fail_extraction_job(&job_id, &reason)?;
-                    tracing::warn!("Lazy structural failed for {:?}: {reason}", file_id);
-                    result.failed_files.push((*file_id, reason));
+                if self.has_structural_layer(file_id)? {
+                    result.files_cached += 1;
+                    result.cached_file_ids.push(*file_id);
+                    continue;
+                }
+                if self.store.get_file(file_id)?.is_none()
+                    && self.store.find_file_inventory_by_id(file_id)?.is_none()
+                {
+                    result.failed_files.push((
+                        *file_id,
+                        format!("file not found in files or inventory: {file_id:?}"),
+                    ));
+                    continue;
+                }
+                if self.store.get_file(file_id)?.is_none() {
+                    let file_info = self.file_info_for_lazy(file_id)?;
+                    self.store.upsert_file(&file_info)?;
+                }
+                let job_id = match self.store.claim_file_extraction_job(
+                    file_id,
+                    layer::STRUCTURAL,
+                    None,
+                    None,
+                    None,
+                )? {
+                    ClaimResult::Claimed { job_id } => job_id,
+                    ClaimResult::AlreadyBuilding { job_id } => {
+                        result.files_pending += 1;
+                        result.pending_job_ids.push(job_id);
+                        continue;
+                    }
+                };
+                match self.reindex_file_structural(file_id, token) {
+                    Ok(ReindexOutcome::Built) => {
+                        self.store.complete_extraction_job(&job_id)?;
+                        result.files_built += 1;
+                        result.built_file_ids.push(*file_id);
+                    }
+                    Ok(ReindexOutcome::Cancelled) => {
+                        self.store.fail_extraction_job(
+                            &job_id,
+                            "structural extraction budget exceeded",
+                        )?;
+                        result.budget_exceeded = true;
+                        break;
+                    }
+                    Err(e) => {
+                        let reason = format!("{e:#}");
+                        self.store.fail_extraction_job(&job_id, &reason)?;
+                        tracing::warn!("Lazy structural failed for {:?}: {reason}", file_id);
+                        result.failed_files.push((*file_id, reason));
+                    }
+                }
+            }
+        } else {
+            // Multi-file path: filter cached files, then claim → Rayon parallel
+            // extract → single-transaction SQLite batch commit per bounded chunk.
+            let mut to_build = Vec::new();
+            for &file_id in &unique_ids {
+                if self.has_structural_layer(&file_id)? {
+                    result.files_cached += 1;
+                    result.cached_file_ids.push(file_id);
+                    continue;
+                }
+                if self.store.get_file(&file_id)?.is_none()
+                    && self.store.find_file_inventory_by_id(&file_id)?.is_none()
+                {
+                    result.failed_files.push((
+                        file_id,
+                        format!("file not found in files or inventory: {file_id:?}"),
+                    ));
+                    continue;
+                }
+                to_build.push(file_id);
+            }
+
+            let chunk_size = rayon::current_num_threads().clamp(4, 16);
+            let canonical_root = self.canonical_project_root_resolved();
+            let project_root = self.project_root.as_deref();
+
+            'chunks: for chunk in to_build.chunks(chunk_size) {
+                if start.elapsed().as_millis() > LAZY_STRUCTURAL_LOOP_GUARD_MS as u128
+                    || token.is_some_and(CancelCheck::is_cancelled)
+                {
+                    result.budget_exceeded = true;
+                    break;
+                }
+
+                let mut claimed_work: Vec<(FileId, String, FileInfo)> =
+                    Vec::with_capacity(chunk.len());
+                for &file_id in chunk {
+                    if self.store.get_file(&file_id)?.is_none() {
+                        let file_info = self.file_info_for_lazy(&file_id)?;
+                        self.store.upsert_file(&file_info)?;
+                    }
+                    let file_info = match self.file_info_for_lazy(&file_id) {
+                        Ok(info) => info,
+                        Err(e) => {
+                            let reason = format!("{e:#}");
+                            result.failed_files.push((file_id, reason));
+                            continue;
+                        }
+                    };
+                    match self.store.claim_file_extraction_job(
+                        &file_id,
+                        layer::STRUCTURAL,
+                        None,
+                        None,
+                        None,
+                    )? {
+                        ClaimResult::Claimed { job_id } => {
+                            claimed_work.push((file_id, job_id, file_info));
+                        }
+                        ClaimResult::AlreadyBuilding { job_id } => {
+                            result.files_pending += 1;
+                            result.pending_job_ids.push(job_id);
+                        }
+                    }
+                }
+
+                if claimed_work.is_empty() {
+                    continue;
+                }
+
+                // Parallel pure-CPU extraction phase (zero DB lock held).
+                let extracted: Vec<(FileId, String, String, Result<FileFacts>)> = claimed_work
+                    .par_iter()
+                    .map(|(file_id, job_id, info)| {
+                        let facts = extract_structural_facts_pure(
+                            info,
+                            project_root,
+                            canonical_root.as_deref(),
+                        );
+                        (*file_id, job_id.clone(), info.path.clone(), facts)
+                    })
+                    .collect();
+
+                // CP6: check cancellation before any destructive DB batch commit.
+                if token.is_some_and(CancelCheck::is_cancelled) {
+                    for (_, job_id, _, _) in &extracted {
+                        let _ = self
+                            .store
+                            .fail_extraction_job(job_id, "structural extraction budget exceeded");
+                    }
+                    result.budget_exceeded = true;
+                    break 'chunks;
+                }
+
+                let mut ready_jobs: Vec<(FileId, String, String)> = Vec::new();
+                let mut batch_facts: Vec<FileFacts> = Vec::new();
+                for (file_id, job_id, path, outcome) in extracted {
+                    match outcome {
+                        Ok(facts) => {
+                            tracing::info!(
+                                "Lazy structural: {} ({} symbols, {} refs)",
+                                path,
+                                facts.symbol_count(),
+                                facts.reference_count()
+                            );
+                            ready_jobs.push((file_id, job_id, facts.file.content_hash.clone()));
+                            batch_facts.push(facts);
+                        }
+                        Err(e) => {
+                            let reason = format!("{e:#}");
+                            self.store.fail_extraction_job(&job_id, &reason)?;
+                            tracing::warn!("Lazy structural failed for {:?}: {reason}", file_id);
+                            result.failed_files.push((file_id, reason));
+                        }
+                    }
+                }
+
+                if !batch_facts.is_empty() {
+                    if let Err(e) = self
+                        .store
+                        .replace_file_facts_batch_with_invalidation(&batch_facts)
+                    {
+                        let reason = format!("{e:#}");
+                        for (_, job_id, _) in &ready_jobs {
+                            let _ = self.store.fail_extraction_job(job_id, &reason);
+                        }
+                        return Err(e);
+                    }
+                    if let Ok(mut cache) = self.verified_type_ranges.lock() {
+                        for (file_id, _, hash) in &ready_jobs {
+                            cache.insert(*file_id, hash.clone());
+                        }
+                    }
+                    for (file_id, job_id, _) in ready_jobs {
+                        self.store.complete_extraction_job(&job_id)?;
+                        result.files_built += 1;
+                        result.built_file_ids.push(file_id);
+                    }
                 }
             }
         }
@@ -790,20 +1052,12 @@ impl LazyStructuralService {
         })?;
         let resolved_path = self.resolve_file_path(&file_info.path);
         // Security: ensure path is within project root.
-        if let Some(root) = &self.project_root {
-            let canonical_root = root.canonicalize().with_context(|| {
-                format!("failed to canonicalize project root {}", root.display())
-            })?;
-            let canonical_file = resolved_path
-                .canonicalize()
-                .with_context(|| format!("failed to canonicalize {}", resolved_path.display()))?;
-            anyhow::ensure!(
-                canonical_file.starts_with(&canonical_root),
-                "path traversal detected: {} is outside project root {}",
-                canonical_file.display(),
-                canonical_root.display()
-            );
-        }
+        let canonical_root = self.canonical_project_root_resolved();
+        ensure_within_project_root(
+            &resolved_path,
+            self.project_root.as_deref(),
+            canonical_root.as_deref(),
+        )?;
         let src = workspace::read_source(&resolved_path)
             .with_context(|| format!("failed to read {}", resolved_path.display()))?;
         let source = src.text;
@@ -865,6 +1119,9 @@ impl LazyStructuralService {
         // a partial failure cannot leave references in a destroyed state.
         self.store
             .replace_file_facts_with_invalidation(file_id, &facts)?;
+        if let Ok(mut cache) = self.verified_type_ranges.lock() {
+            cache.insert(*file_id, content_hash);
+        }
 
         tracing::info!(
             "Lazy structural: {} ({} symbols, {} refs)",
@@ -873,6 +1130,15 @@ impl LazyStructuralService {
             facts.reference_count()
         );
         Ok(ReindexOutcome::Built)
+    }
+
+    fn canonical_project_root_resolved(&self) -> Option<PathBuf> {
+        if self.canonical_project_root.is_some() {
+            return self.canonical_project_root.clone();
+        }
+        self.project_root
+            .as_ref()
+            .and_then(|root| root.canonicalize().ok())
     }
 
     fn incremental_resolve_and_build(&self, file_ids: &[FileId]) -> Result<()> {
@@ -911,9 +1177,12 @@ impl LazyStructuralService {
             return Ok(rel.to_string_lossy().replace('\\', "/"));
         }
 
-        let canonical_root = root
-            .canonicalize()
-            .with_context(|| format!("failed to canonicalize project root {}", root.display()))?;
+        let canonical_root = match self.canonical_project_root_resolved() {
+            Some(c) => c,
+            None => root.canonicalize().with_context(|| {
+                format!("failed to canonicalize project root {}", root.display())
+            })?,
+        };
         let canonical_path = path
             .canonicalize()
             .with_context(|| format!("failed to canonicalize {}", path.display()))?;
@@ -970,241 +1239,119 @@ impl LazyStructuralService {
             return self.candidate_provider.candidates_for_symbol(name);
         }
 
-        let project_root = match &self.project_root {
-            Some(root) => root,
-            None => return Ok(Vec::new()),
+        let Some(project_root) = &self.project_root else {
+            return Ok(Vec::new());
         };
 
-        let mut paths =
-            run_rg_candidate_paths(project_root, name, Some(normalized_scope.as_str()), true)?;
-        if paths.is_empty() {
-            paths =
-                run_rg_candidate_paths(project_root, name, Some(normalized_scope.as_str()), false)?;
-        }
-
-        let mut seen = std::collections::HashSet::new();
-        let mut file_ids = Vec::new();
-        for rel in paths {
-            if rel.is_empty() {
-                continue;
-            }
-            let file_id = resolve_or_inventory_candidate(&self.store, project_root, &rel)?;
-            if let Some(file_id) = file_id
-                && seen.insert(file_id)
-            {
-                file_ids.push(file_id);
-            }
-        }
-        Ok(file_ids)
+        let out = scan_candidates(
+            &self.store,
+            project_root,
+            &CandidateScanRequest {
+                query: name,
+                scope: Some(normalized_scope.as_str()),
+                language: None,
+                preferred_path: None,
+                mode: CandidateScanMode::Definitions,
+                max_candidates: MAX_CANDIDATE_FILES,
+                timeout: Duration::from_millis(CANDIDATE_SCAN_TIMEOUT_MS),
+                cancel: None,
+                seed_inventory_if_empty: true,
+            },
+        )?;
+        Ok(out.hits.into_iter().map(|h| h.file_id).collect())
     }
 }
 
-fn resolve_or_inventory_candidate(
-    store: &Store,
-    project_root: &Path,
-    rel_path: &str,
-) -> Result<Option<FileId>> {
-    if let Some(file_id) = store.resolve_file_id(project_root, rel_path)? {
-        return Ok(Some(file_id));
+fn resolve_file_path_with_root(relative: &str, project_root: Option<&Path>) -> PathBuf {
+    let path = PathBuf::from(relative);
+    if path.is_absolute() {
+        return path;
     }
-    if let Some(row) = store.find_file_inventory_by_path(rel_path)? {
-        return Ok(file_id_from_inventory_bytes(&row.file_id));
+    match project_root {
+        Some(root) => root.join(relative),
+        None => path,
     }
-    insert_inventory_candidate(store, project_root, rel_path)
 }
 
-fn insert_inventory_candidate(
-    store: &Store,
-    project_root: &Path,
-    rel_path: &str,
-) -> Result<Option<FileId>> {
-    if rel_path.is_empty() || Path::new(rel_path).is_absolute() {
-        return Ok(None);
-    }
-
-    let abs_path = project_root.join(rel_path);
-    let canonical_root = project_root.canonicalize().with_context(|| {
-        format!(
-            "failed to canonicalize project root {}",
-            project_root.display()
-        )
-    })?;
-    let canonical_file = match abs_path.canonicalize() {
-        Ok(path) => path,
-        Err(_) => return Ok(None),
+fn ensure_within_project_root(
+    resolved_path: &Path,
+    project_root: Option<&Path>,
+    canonical_root: Option<&Path>,
+) -> Result<()> {
+    let Some(root) = project_root else {
+        return Ok(());
     };
-    if !canonical_file.starts_with(&canonical_root) {
-        return Ok(None);
-    }
-
-    let metadata = match std::fs::metadata(&canonical_file) {
-        Ok(metadata) if metadata.is_file() => metadata,
-        _ => return Ok(None),
+    let canonical_root_owned;
+    let canonical_root = match canonical_root {
+        Some(cached) => cached,
+        None => {
+            canonical_root_owned = root.canonicalize().with_context(|| {
+                format!("failed to canonicalize project root {}", root.display())
+            })?;
+            canonical_root_owned.as_path()
+        }
     };
-    let language = Language::from_path(Path::new(rel_path)).unwrap_or_default();
-    let mtime = metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or_default();
-
-    #[cfg(unix)]
-    let (inode, dev) = {
-        use std::os::unix::fs::MetadataExt;
-        (metadata.ino() as i64, metadata.dev() as i64)
-    };
-    #[cfg(not(unix))]
-    let (inode, dev) = (0i64, 0i64);
-
-    let file_id = FileId::generate(rel_path);
-    store.insert_file_inventory(&DiscoveredFile {
-        file_id,
-        path: rel_path.to_string(),
-        language,
-        mtime,
-        size: metadata.len() as i64,
-        inode,
-        dev,
-    })?;
-    Ok(Some(file_id))
+    let canonical_file = resolved_path
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize {}", resolved_path.display()))?;
+    anyhow::ensure!(
+        canonical_file.starts_with(canonical_root),
+        "path traversal detected: {} is outside project root {}",
+        canonical_file.display(),
+        canonical_root.display()
+    );
+    Ok(())
 }
 
-fn run_rg_candidate_paths(
-    project_root: &Path,
-    name: &str,
-    scope: Option<&str>,
-    definition_like: bool,
-) -> Result<Vec<String>> {
-    let mut cmd = std::process::Command::new("rg");
-    cmd.args([
-        "--files-with-matches",
-        "--no-heading",
-        "--max-count=1",
-        "--path-separator",
-        "/",
-    ]);
-    for glob in [
-        "*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp", "*.rs", "*.go", "*.java", "*.py", "*.ts",
-        "*.tsx", "*.js", "*.jsx", "*.ets", "*.sts", "*.cs", "*.php", "*.rb", "*.kt", "*.kts",
-        "*.cj",
-    ] {
-        cmd.arg("--type-add").arg(format!("atlassrc:{glob}"));
-    }
-    cmd.args(["--type", "atlassrc"]);
-    cmd.args(["--glob", "!.git/**"]);
-    if project_root.join(".atlasignore").exists() {
-        cmd.args(["--ignore-file", ".atlasignore"]);
-    }
-
-    let pattern;
-    if definition_like {
-        pattern = format!(r"\b{}\s*\(", regex::escape(name));
-        cmd.arg(&pattern);
-    } else {
-        cmd.args(["--word-regexp", "--fixed-strings"]);
-        cmd.arg(name);
-    }
-    if let Some(scope) = scope.filter(|s| !s.is_empty() && *s != ".") {
-        cmd.arg(scope);
-    }
-    // With no path argument, ripgrep uses stdin when it sees a readable pipe.
-    cmd.current_dir(project_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(_) => return Ok(Vec::new()),
-    };
-    let stdout = match child.stdout.take() {
-        Some(stdout) => stdout,
-        None => return Ok(Vec::new()),
-    };
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let reader = std::io::BufReader::new(stdout);
-        for line in reader.lines() {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-
-    let deadline = Instant::now() + Duration::from_millis(RG_CANDIDATE_TIMEOUT_MS);
-    let mut paths = Vec::new();
-    loop {
-        if paths.len() >= MAX_CANDIDATE_FILES {
-            let _ = child.kill();
-            break;
-        }
-        if child.try_wait()?.is_some() {
-            break;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            let _ = child.kill();
-            break;
-        }
-        let wait = std::cmp::min(deadline - now, Duration::from_millis(25));
-        match rx.recv_timeout(wait) {
-            Ok(Ok(line)) => {
-                let line = line.trim();
-                if !line.is_empty() {
-                    paths.push(line.to_string());
-                }
-            }
-            Ok(Err(_)) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                if child.try_wait()?.is_some() {
-                    break;
-                }
-            }
-        }
-    }
-
-    let _ = child.wait();
-    drain_rg_candidate_lines(&rx, &mut paths);
-    paths.truncate(MAX_CANDIDATE_FILES);
-    Ok(paths)
+fn extract_resolution_symbols_facts_pure(
+    file_info: &FileInfo,
+    project_root: Option<&Path>,
+    canonical_root: Option<&Path>,
+) -> Result<FileFacts> {
+    let frontend = create_frontend(file_info.language)
+        .ok_or_else(|| anyhow::anyhow!("frontend not available for {:?}", file_info.language))?;
+    let resolved_path = resolve_file_path_with_root(&file_info.path, project_root);
+    ensure_within_project_root(&resolved_path, project_root, canonical_root)?;
+    let src = workspace::read_source(&resolved_path)
+        .with_context(|| format!("failed to read {}", resolved_path.display()))?;
+    extract_file_with_mode(
+        &frontend,
+        file_info.file_id,
+        Path::new(&file_info.path),
+        &src.text,
+        &src.file_hash,
+        ExtractionMode::ResolutionSymbols,
+        &(),
+    )
 }
 
-fn drain_rg_candidate_lines(
-    rx: &std::sync::mpsc::Receiver<std::io::Result<String>>,
-    paths: &mut Vec<String>,
-) {
-    let drain_deadline = Instant::now() + Duration::from_millis(100);
-    while paths.len() < MAX_CANDIDATE_FILES {
-        match rx.try_recv() {
-            Ok(Ok(line)) => {
-                let line = line.trim();
-                if !line.is_empty() {
-                    paths.push(line.to_string());
-                }
-            }
-            Ok(Err(_)) => break,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                if Instant::now() >= drain_deadline {
-                    break;
-                }
-                match rx.recv_timeout(Duration::from_millis(10)) {
-                    Ok(Ok(line)) => {
-                        let line = line.trim();
-                        if !line.is_empty() {
-                            paths.push(line.to_string());
-                        }
-                    }
-                    Ok(Err(_)) => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                }
-            }
-        }
+fn extract_structural_facts_pure(
+    file_info: &FileInfo,
+    project_root: Option<&Path>,
+    canonical_root: Option<&Path>,
+) -> Result<FileFacts> {
+    let frontend = create_frontend(file_info.language)
+        .ok_or_else(|| anyhow::anyhow!("frontend not available for {:?}", file_info.language))?;
+    let resolved_path = resolve_file_path_with_root(&file_info.path, project_root);
+    ensure_within_project_root(&resolved_path, project_root, canonical_root)?;
+    let src = workspace::read_source(&resolved_path)
+        .with_context(|| format!("failed to read {}", resolved_path.display()))?;
+    if src.text.len() > LAZY_STRUCTURAL_MAX_FILE_BYTES {
+        return Err(anyhow::anyhow!(
+            "file exceeds lazy structural size limit ({} bytes > {} bytes); use `atlas index` for full indexing",
+            src.text.len(),
+            LAZY_STRUCTURAL_MAX_FILE_BYTES
+        ));
     }
+    extract_file_with_mode(
+        &frontend,
+        file_info.file_id,
+        Path::new(&file_info.path),
+        &src.text,
+        &src.file_hash,
+        ExtractionMode::Structural,
+        &(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1872,18 +2019,9 @@ mod tests {
         assert_eq!(active.job_id, job_id);
     }
 
-    // ── ripgrep candidate provider tests ──────────────────────────────────
-
-    /// Check whether `rg` is available on this system.
-    fn rg_available() -> bool {
-        std::process::Command::new("rg")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
+    // ── in-process candidate provider tests (zero external binaries) ──────
 
     /// Counter for unique temp directories across test invocations.
-    /// Avoids collisions when tests run in the same process.
     fn next_test_counter() -> usize {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -1892,13 +2030,13 @@ mod tests {
 
     /// Helper: create a temp project dir, insert files into the store,
     /// and return (store, project_root, provider).
-    fn setup_ripgrep_test(
+    fn setup_candidate_scan_test(
         files: &[(&str, &str)], // (path, content)
         atlasignore: Option<&str>,
     ) -> (Arc<Store>, PathBuf, DefaultCandidateProvider) {
         let store = test_store();
         let root = std::env::temp_dir().join(format!(
-            "atlas_rg_test_{}_{}",
+            "atlas_scan_test_{}_{}",
             std::process::id(),
             next_test_counter(),
         ));
@@ -1931,19 +2069,13 @@ mod tests {
         (store, root, provider)
     }
 
-    /// Clean up a temp project dir.
-    fn cleanup_ripgrep_test(root: &PathBuf) {
+    fn cleanup_candidate_scan_test(root: &PathBuf) {
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn candidates_from_ripgrep_respects_atlasignore() {
-        if !rg_available() {
-            eprintln!("skipping test: rg not available");
-            return;
-        }
-
-        let (_store, root, provider) = setup_ripgrep_test(
+    fn candidates_from_inprocess_scan_respects_atlasignore() {
+        let (_store, root, provider) = setup_candidate_scan_test(
             &[
                 ("src/lib.rs", "somecontent"),
                 ("src/generated.rs", "somecontent"),
@@ -1952,10 +2084,8 @@ mod tests {
             Some("generated.rs\nbuild/"),
         );
 
-        // "somecontent" exists in all three files.
-        // .atlasignore excludes generated.rs and build/
         let candidates = provider.candidates_for_symbol("somecontent").unwrap();
-        cleanup_ripgrep_test(&root);
+        cleanup_candidate_scan_test(&root);
 
         let expected_included = FileId::generate("src/lib.rs");
         let expected_excluded_generated = FileId::generate("src/generated.rs");
@@ -1975,46 +2105,41 @@ mod tests {
     }
 
     #[test]
-    fn candidates_from_ripgrep_works_without_atlasignore() {
-        if !rg_available() {
-            eprintln!("skipping test: rg not available");
-            return;
-        }
-
-        let (_store, root, provider) = setup_ripgrep_test(
+    fn candidates_from_inprocess_scan_works_without_atlasignore() {
+        let (_store, root, provider) = setup_candidate_scan_test(
             &[
-                ("src/main.rs", "myfunction"),
-                ("tests/test.rs", "myfunction"),
+                ("src/main.rs", "fn myfunction() {}"),
+                ("tests/test.rs", "myfunction()"),
             ],
-            None, // no .atlasignore
+            None,
         );
 
         let candidates = provider.candidates_for_symbol("myfunction").unwrap();
-        cleanup_ripgrep_test(&root);
+        cleanup_candidate_scan_test(&root);
 
         assert!(
             !candidates.is_empty(),
             "should return results when .atlasignore does not exist"
         );
+        assert_eq!(
+            candidates[0],
+            FileId::generate("src/main.rs"),
+            "definition file should rank ahead of test file: {candidates:?}"
+        );
     }
 
     #[test]
-    fn candidates_from_ripgrep_covers_all_nonstandard_language_extensions() {
-        if !rg_available() {
-            eprintln!("skipping test: rg not available");
-            return;
-        }
-
+    fn candidates_from_inprocess_scan_covers_all_nonstandard_language_extensions() {
         let files = [
             ("src/main.ets", "frameworkProbe()"),
             ("src/main.sts", "frameworkProbe()"),
             ("src/Main.cs", "frameworkProbe()"),
             ("src/main.cj", "frameworkProbe()"),
         ];
-        let (_store, root, provider) = setup_ripgrep_test(&files, None);
+        let (_store, root, provider) = setup_candidate_scan_test(&files, None);
 
         let candidates = provider.candidates_for_symbol("frameworkProbe").unwrap();
-        cleanup_ripgrep_test(&root);
+        cleanup_candidate_scan_test(&root);
 
         for (path, _) in files {
             assert!(
@@ -2025,17 +2150,12 @@ mod tests {
     }
 
     #[test]
-    fn candidates_from_ripgrep_returns_store_file_ids() {
-        if !rg_available() {
-            eprintln!("skipping test: rg not available");
-            return;
-        }
-
+    fn candidates_from_inprocess_scan_returns_store_file_ids() {
         let (store, root, provider) =
-            setup_ripgrep_test(&[("src/unique_name.rs", "uniqueterm")], None);
+            setup_candidate_scan_test(&[("src/unique_name.rs", "uniqueterm")], None);
 
         let candidates = provider.candidates_for_symbol("uniqueterm").unwrap();
-        cleanup_ripgrep_test(&root);
+        cleanup_candidate_scan_test(&root);
 
         assert_eq!(
             candidates.len(),
@@ -2043,26 +2163,21 @@ mod tests {
             "expected exactly one candidate, got: {candidates:?}"
         );
 
-        // The returned FileId should match what the store resolves
         let resolved = store
             .resolve_file_id(&root, "src/unique_name.rs")
             .unwrap()
             .expect("store should resolve the file");
         assert_eq!(
             candidates[0], resolved,
-            "ripgrep result FileId should match store.resolve_file_id"
+            "scan result FileId should match store.resolve_file_id"
         );
     }
 
     #[test]
-    fn run_rg_candidate_paths_stops_at_candidate_limit() {
-        if !rg_available() {
-            eprintln!("skipping test: rg not available");
-            return;
-        }
-
+    fn inprocess_candidate_scan_stops_at_candidate_limit() {
+        let store = test_store();
         let root = std::env::temp_dir().join(format!(
-            "atlas_rg_limit_test_{}_{}",
+            "atlas_scan_limit_test_{}_{}",
             std::process::id(),
             next_test_counter(),
         ));
@@ -2075,63 +2190,31 @@ mod tests {
             .unwrap();
         }
 
-        let paths = run_rg_candidate_paths(&root, "sharedterm", None, true).unwrap();
-        cleanup_ripgrep_test(&root);
+        let provider = DefaultCandidateProvider::new(store, Some(root.clone()));
+        let candidates = provider.candidates_for_symbol("sharedterm").unwrap();
+        cleanup_candidate_scan_test(&root);
 
         assert_eq!(
-            paths.len(),
+            candidates.len(),
             MAX_CANDIDATE_FILES,
             "candidate discovery must stop at the lazy structural limit"
         );
     }
 
     #[test]
-    fn run_rg_candidate_paths_drains_fast_process_output() {
-        if !rg_available() {
-            eprintln!("skipping test: rg not available");
-            return;
-        }
-
-        let root = std::env::temp_dir().join(format!(
-            "atlas_rg_fast_drain_test_{}_{}",
-            std::process::id(),
-            next_test_counter(),
-        ));
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(
-            root.join("src/fast.c"),
-            "static void fast_symbol(void) {}\n",
-        )
-        .unwrap();
-
-        let paths = run_rg_candidate_paths(&root, "fast_symbol", None, true).unwrap();
-        cleanup_ripgrep_test(&root);
-
-        assert!(
-            paths.iter().any(|path| path == "src/fast.c"),
-            "candidate discovery should drain stdout even when rg exits quickly: {paths:?}"
-        );
-    }
-
-    #[test]
-    fn candidates_from_ripgrep_inventories_unindexed_hits() {
-        if !rg_available() {
-            eprintln!("skipping test: rg not available");
-            return;
-        }
-
+    fn candidates_from_inprocess_scan_inventories_unindexed_hits() {
         let store = test_store();
         let root = std::env::temp_dir().join(format!(
-            "atlas_rg_inventory_test_{}_{}",
+            "atlas_scan_inventory_test_{}_{}",
             std::process::id(),
             next_test_counter(),
         ));
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/lib.rs"), "fn late_inventory() {}\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct LateInventory;\n").unwrap();
 
         let provider = DefaultCandidateProvider::new(store.clone(), Some(root.clone()));
-        let candidates = provider.candidates_for_symbol("late_inventory").unwrap();
-        cleanup_ripgrep_test(&root);
+        let candidates = provider.candidates_for_symbol("LateInventory").unwrap();
+        cleanup_candidate_scan_test(&root);
 
         let expected = FileId::generate("src/lib.rs");
         assert_eq!(candidates, vec![expected]);
@@ -2140,7 +2223,7 @@ mod tests {
                 .find_file_inventory_by_path("src/lib.rs")
                 .unwrap()
                 .is_some(),
-            "unindexed rg hit should be inserted into file_inventory"
+            "unindexed hit should be inserted into file_inventory"
         );
     }
 }

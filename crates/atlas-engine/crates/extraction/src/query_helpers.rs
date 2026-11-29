@@ -89,8 +89,39 @@ pub(crate) fn collect_captures<'a>(
     slot: &'static str,
     cancel_token: Option<&dyn CancelCheck>,
 ) -> Result<Vec<(String, Node<'a>)>, ExtractionFailure> {
+    collect_captures_in_ranges(
+        ts_lang,
+        query_src,
+        root,
+        source_bytes,
+        slot,
+        cancel_token,
+        None,
+    )
+}
+
+/// Collect raw `(capture_name, node)` pairs from a single query, optionally
+/// pruning tree-sitter cursor traversal in C to the provided byte ranges.
+///
+/// When `byte_ranges` is `Some(ranges)`, overlapping/adjacent ranges are merged
+/// and `QueryCursor::set_byte_range` is applied per disjoint range. Because
+/// tree-sitter visits every AST subtree intersecting `[start, end)`, every
+/// capture lying inside `[start, end)` is guaranteed to be visited while
+/// unrelated sibling function subtrees are skipped entirely.
+pub(crate) fn collect_captures_in_ranges<'a>(
+    ts_lang: &tree_sitter::Language,
+    query_src: &str,
+    root: Node<'a>,
+    source_bytes: &[u8],
+    slot: &'static str,
+    cancel_token: Option<&dyn CancelCheck>,
+    byte_ranges: Option<&[(u32, u32)]>,
+) -> Result<Vec<(String, Node<'a>)>, ExtractionFailure> {
     let trimmed = query_src.trim();
     if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if matches!(byte_ranges, Some([])) {
         return Ok(Vec::new());
     }
 
@@ -120,35 +151,88 @@ pub(crate) fn collect_captures<'a>(
     let mut cursor = QueryCursor::new();
     let mut captures_result = Vec::new();
     let mut seen = HashSet::new();
-
-    let mut captures = cursor.captures(&query, root, source_bytes);
     let mut count = 0usize;
-    while let Some((m, capture_index)) = captures.next() {
-        if let Some(cap) = m.captures.get(*capture_index)
-            && seen.insert((cap.index, cap.node.id()))
-        {
-            let name = capture_names
-                .get(cap.index as usize)
-                .cloned()
-                .unwrap_or_else(|| format!("capture_{}", cap.index));
-            // Captures prefixed with `_` exist only for query predicates.
-            // They are constraints, not facts for language normalizers.
-            if !name.starts_with('_') {
-                captures_result.push((name, cap.node));
+
+    let merged_ranges: Option<Vec<(usize, usize)>> = byte_ranges.map(|ranges| {
+        let mut sorted: Vec<(usize, usize)> = ranges
+            .iter()
+            .filter(|&&(s, e)| s < e)
+            .map(|&(s, e)| (s as usize, e as usize))
+            .collect();
+        sorted.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+        for (start, end) in sorted {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
             }
         }
-        count += 1;
-        if count.is_multiple_of(100)
-            && let Some(t) = cancel_token
-            && t.is_cancelled()
-        {
-            return Err(ExtractionFailure {
-                kind: ExtractionFailureKind::Cancelled,
-                file_path: String::new(), // caller fills if needed
-                language: types::Language::TypeScript, // placeholder — caller fills
-                slot: Some(slot),
-                message: "cancelled".to_string(),
-            });
+        merged
+    });
+
+    if let Some(ranges) = merged_ranges {
+        for (start, end) in ranges {
+            cursor.set_byte_range(start..end);
+            let mut captures = cursor.captures(&query, root, source_bytes);
+            while let Some((m, capture_index)) = captures.next() {
+                if let Some(cap) = m.captures.get(*capture_index)
+                    && seen.insert((cap.index, cap.node.id()))
+                {
+                    let name = capture_names
+                        .get(cap.index as usize)
+                        .cloned()
+                        .unwrap_or_else(|| format!("capture_{}", cap.index));
+                    if !name.starts_with('_') {
+                        captures_result.push((name, cap.node));
+                    }
+                }
+                count += 1;
+                if count.is_multiple_of(100)
+                    && let Some(t) = cancel_token
+                    && t.is_cancelled()
+                {
+                    return Err(ExtractionFailure {
+                        kind: ExtractionFailureKind::Cancelled,
+                        file_path: String::new(),
+                        language: types::Language::TypeScript,
+                        slot: Some(slot),
+                        message: "cancelled".to_string(),
+                    });
+                }
+            }
+        }
+    } else {
+        let mut captures = cursor.captures(&query, root, source_bytes);
+        while let Some((m, capture_index)) = captures.next() {
+            if let Some(cap) = m.captures.get(*capture_index)
+                && seen.insert((cap.index, cap.node.id()))
+            {
+                let name = capture_names
+                    .get(cap.index as usize)
+                    .cloned()
+                    .unwrap_or_else(|| format!("capture_{}", cap.index));
+                // Captures prefixed with `_` exist only for query predicates.
+                // They are constraints, not facts for language normalizers.
+                if !name.starts_with('_') {
+                    captures_result.push((name, cap.node));
+                }
+            }
+            count += 1;
+            if count.is_multiple_of(100)
+                && let Some(t) = cancel_token
+                && t.is_cancelled()
+            {
+                return Err(ExtractionFailure {
+                    kind: ExtractionFailureKind::Cancelled,
+                    file_path: String::new(), // caller fills if needed
+                    language: types::Language::TypeScript, // placeholder — caller fills
+                    slot: Some(slot),
+                    message: "cancelled".to_string(),
+                });
+            }
         }
     }
     Ok(captures_result)

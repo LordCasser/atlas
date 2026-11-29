@@ -35,6 +35,16 @@ impl ToolRouter {
             return None;
         };
         let file_path = sel.file_path.as_deref()?;
+        self.resolve_or_register_project_file_id(file_path)
+    }
+
+    /// Resolve a project-relative `file_path` across indexed `files`,
+    /// `file_inventory`, or a validated on-disk file under the active project root.
+    ///
+    /// Used by cold-file MCP entry points (`symbol(file_path, line)`, `trace`,
+    /// `file_dependencies`, and `SymbolSelector`) so fresh Focus sessions can
+    /// materialize cold files on first call without requiring prior indexing.
+    pub(crate) fn resolve_or_register_project_file_id(&self, file_path: &str) -> Option<FileId> {
         let clean = file_path
             .trim()
             .trim_start_matches("./")

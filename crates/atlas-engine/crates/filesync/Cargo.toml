@@ -15,6 +15,7 @@ resolution = { path = "../resolution" }
 workspace = { path = "../workspace" }
 anyhow = "1"
 blake3 = "1"
+ignore = "0.4"
 rayon = "1"
 serde_json = "1"
 tracing = "0.1"

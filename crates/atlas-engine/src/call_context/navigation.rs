@@ -70,34 +70,34 @@ impl Investigation<'_> {
             })
             .collect();
         let mut related = vec![];
-        if let [symbol] = selected.as_slice() {
-            if trusted(symbol) {
-                let syntax = extraction::cpp_expressions::expression_function(
-                    parsed.tree.root_node(),
-                    symbol.name_range,
-                );
-                let definition = syntax.is_some_and(|n| {
-                    n.kind() == "function_definition"
-                        && cpp::range(n) == symbol.range
-                        && written_body(n).is_some()
-                });
-                self.reserve_item()?;
-                self.result.items.push(CallContextItem {
-                    subject: subject.clone(),
-                    kind: if definition { ContextItemKind::Definition } else { ContextItemKind::Declaration },
-                    role: "selected_callable",
-                    location: ContextLocation { file_id: file.file_id,
-                        range: if definition { symbol.range } else { symbol.name_range } },
-                    symbol_id: Some(symbol.id), related_locations: vec![],
-                    message: "The selection names this indexed callable declaration. A definition range is returned only when its recorded identity matches the source definition; no call target is selected.".into(),
-                });
-                if !definition && syntax.is_some_and(|n| cpp::range(n) == symbol.range) {
-                    self.navigation_gap(subject, "callable_navigation_unavailable",
-                        "The callable declaration is recorded, but the body extent depends on parser recovery. The name remains navigable; inspect the source before choosing a body range.",
-                        vec![ContextLocation { file_id: file.file_id, range: symbol.range }])?;
-                }
-                return Ok(());
+        if let [symbol] = selected.as_slice()
+            && trusted(symbol)
+        {
+            let syntax = extraction::cpp_expressions::expression_function(
+                parsed.tree.root_node(),
+                symbol.name_range,
+            );
+            let definition = syntax.is_some_and(|n| {
+                n.kind() == "function_definition"
+                    && cpp::range(n) == symbol.range
+                    && written_body(n).is_some()
+            });
+            self.reserve_item()?;
+            self.result.items.push(CallContextItem {
+                subject: subject.clone(),
+                kind: if definition { ContextItemKind::Definition } else { ContextItemKind::Declaration },
+                role: "selected_callable",
+                location: ContextLocation { file_id: file.file_id,
+                    range: if definition { symbol.range } else { symbol.name_range } },
+                symbol_id: Some(symbol.id), related_locations: vec![],
+                message: "The selection names this indexed callable declaration. A definition range is returned only when its recorded identity matches the source definition; no call target is selected.".into(),
+            });
+            if !definition && syntax.is_some_and(|n| cpp::range(n) == symbol.range) {
+                self.navigation_gap(subject, "callable_navigation_unavailable",
+                    "The callable declaration is recorded, but the body extent depends on parser recovery. The name remains navigable; inspect the source before choosing a body range.",
+                    vec![ContextLocation { file_id: file.file_id, range: symbol.range }])?;
             }
+            return Ok(());
         }
         for symbol in selected {
             self.check()?;

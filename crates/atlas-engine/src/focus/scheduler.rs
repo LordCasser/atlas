@@ -19,7 +19,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 use std::time::UNIX_EPOCH;
@@ -89,6 +89,11 @@ pub struct FocusScheduler {
     queues: Vec<VecDeque<FocusJob>>,
     pub(crate) coordinator: Arc<ProjectWriteCoordinator>,
     running: AtomicBool,
+    /// Set to `true` by [`Self::stop_background`] so every in-flight detached
+    /// background job (including `UserFocus` / `Sync`) aborts promptly on shutdown.
+    shutdown_flag: Arc<AtomicBool>,
+    /// Event-driven wakeup for the background worker loop (replaces 500ms sleep).
+    wakeup: Arc<Condvar>,
     /// Optional shared tracker for job completion notification.
     /// When set, every dequeued job reaches a terminal tracker state.
     job_tracker: Option<Arc<JobTracker>>,
@@ -107,6 +112,8 @@ impl FocusScheduler {
             ],
             coordinator: Arc::new(ProjectWriteCoordinator::new()),
             running: AtomicBool::new(false),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            wakeup: Arc::new(Condvar::new()),
             job_tracker: None,
         }
     }
@@ -120,6 +127,7 @@ impl FocusScheduler {
     /// Set the closure engine on an existing scheduler (without consuming it).
     pub fn set_engine(&mut self, engine: ClosureEngine) {
         self.engine = Some(engine);
+        self.wakeup.notify_all();
     }
 
     /// Attach a shared JobTracker for completion notification.
@@ -130,9 +138,18 @@ impl FocusScheduler {
         self
     }
 
+    /// Shared handle to the project write coordinator.
+    pub fn coordinator(&self) -> Arc<ProjectWriteCoordinator> {
+        Arc::clone(&self.coordinator)
+    }
+
     /// Set the running flag (controls background worker lifecycle).
     pub fn set_running(&mut self, running: bool) {
         self.running.store(running, Ordering::SeqCst);
+        if running {
+            self.shutdown_flag.store(false, Ordering::Release);
+        }
+        self.wakeup.notify_all();
     }
 
     /// Enqueue a focus window for background building.
@@ -141,6 +158,7 @@ impl FocusScheduler {
         let id = job.id.clone();
         let idx = priority as usize;
         self.queues[idx].push_back(job);
+        self.wakeup.notify_one();
         id
     }
 
@@ -189,7 +207,11 @@ impl FocusScheduler {
                 // been enqueued from another thread.
                 if s.coordinator.is_background_cancelled() {
                     s.coordinator.reset_cancellation();
-                    continue; // let Sync preempt
+                    if s.coordinator.is_foreground_active() {
+                        let wakeup = Arc::clone(&s.wakeup);
+                        let _ = wakeup.wait_timeout(s, Duration::from_millis(20));
+                    }
+                    continue; // let Sync / foreground preempt
                 }
 
                 match s.engine.take() {
@@ -199,20 +221,32 @@ impl FocusScheduler {
                                 engine,
                                 job,
                                 Arc::clone(&s.coordinator),
+                                Arc::clone(&s.shutdown_flag),
                                 s.job_tracker.clone(),
                             ))
                         } else {
                             s.engine = Some(engine);
+                            let wakeup = Arc::clone(&s.wakeup);
+                            let _ = wakeup.wait_timeout(s, Duration::from_millis(500));
                             None
                         }
                     }
-                    None => None,
+                    None => {
+                        let wakeup = Arc::clone(&s.wakeup);
+                        let _ = wakeup.wait_timeout(s, Duration::from_millis(500));
+                        None
+                    }
                 }
             };
 
-            if let Some((engine, job, coordinator, tracker)) = work {
-                let result =
-                    Self::process_detached_job(&engine, job, &coordinator, tracker.as_deref());
+            if let Some((engine, job, coordinator, shutdown_flag, tracker)) = work {
+                let result = Self::process_detached_job(
+                    &engine,
+                    job,
+                    &coordinator,
+                    &shutdown_flag,
+                    tracker.as_deref(),
+                );
                 {
                     let mut s = scheduler.lock().unwrap();
                     s.engine = Some(engine);
@@ -220,8 +254,6 @@ impl FocusScheduler {
                 if let Err(e) = result {
                     tracing::warn!("FocusScheduler background worker error: {e:#}");
                 }
-            } else {
-                std::thread::sleep(Duration::from_millis(500));
             }
         }
     }
@@ -377,6 +409,7 @@ impl FocusScheduler {
         engine: &ClosureEngine,
         mut job: FocusJob,
         coordinator: &ProjectWriteCoordinator,
+        shutdown_flag: &Arc<AtomicBool>,
         job_tracker: Option<&JobTracker>,
     ) -> anyhow::Result<()> {
         let should_reset_cancellation =
@@ -385,7 +418,17 @@ impl FocusScheduler {
         let _guard = coordinator.acquire(job.priority);
         let closure_id = next_job_id();
         job.closure_id = Some(closure_id.clone());
-        let closure_result = engine.build_closure(&job.window, &closure_id);
+        let cancel_flag = matches!(
+            job.priority,
+            FocusPriority::Recent | FocusPriority::Speculative
+        )
+        .then(|| coordinator.cancellation_flag());
+        let closure_result = engine.build_closure_with_cancel(
+            &job.window,
+            &closure_id,
+            cancel_flag,
+            Some(Arc::clone(shutdown_flag)),
+        );
         let closure = match closure_result {
             Ok(closure) => closure,
             Err(err) => {
@@ -402,6 +445,7 @@ impl FocusScheduler {
         if let Some(tracker) = job_tracker {
             tracker.record_built_files(&job.id, closure.files.iter().copied());
         }
+        let mut completed_dataflow = false;
         if job.priority == FocusPriority::Sync {
             if let Err(error) = Self::build_dataflow_for_sync(
                 engine,
@@ -417,15 +461,41 @@ impl FocusScheduler {
                 coordinator.reset_cancellation();
                 return Err(error);
             }
+            completed_dataflow = true;
             coordinator.reset_cancellation();
         } else if job.priority == FocusPriority::UserFocus {
             coordinator.reset_cancellation();
         }
         if let Some(tracker) = job_tracker {
+            Self::record_completed_region(tracker, &job, &closure, completed_dataflow);
             tracker.record_elapsed(start.elapsed().as_millis() as u64);
             tracker.mark_done(&job.id);
         }
         Ok(())
+    }
+
+    fn record_completed_region(
+        tracker: &JobTracker,
+        job: &FocusJob,
+        closure: &super::types::FocusClosure,
+        has_dataflow: bool,
+    ) {
+        let seed_file_id = match &job.window.seed {
+            super::types::FocusSeed::File { file_id, .. }
+            | super::types::FocusSeed::Position { file_id, .. } => Some(*file_id),
+            super::types::FocusSeed::Symbol { file_id, .. } => *file_id,
+            super::types::FocusSeed::Files { file_ids, .. } => file_ids.first().copied(),
+            super::types::FocusSeed::Field { .. } => None,
+        };
+        let coverage_mask =
+            super::types::RegionCoverage::from_strategies(&job.window.strategies, has_dataflow);
+        tracker.record_completed_region(super::job_tracker::CompletedJobRegion {
+            seed_file_id,
+            core_files: closure.files.iter().copied().collect(),
+            boundary_files: closure.boundary_files.iter().copied().collect(),
+            coverage_mask,
+            depth: job.window.max_iterations,
+        });
     }
 
     fn build_tracked_closure(
@@ -439,6 +509,12 @@ impl FocusScheduler {
             Ok(closure) => {
                 if let Some(tracker) = job_tracker {
                     tracker.record_built_files(&job.id, closure.files.iter().copied());
+                    Self::record_completed_region(
+                        tracker,
+                        job,
+                        &closure,
+                        job.priority == FocusPriority::Sync,
+                    );
                 }
                 Ok((closure_id, closure))
             }
@@ -471,6 +547,8 @@ impl FocusScheduler {
     /// Call [`shutdown`] to block until the thread exits.
     pub fn stop_background(&self) {
         self.running.store(false, Ordering::SeqCst);
+        self.shutdown_flag.store(true, Ordering::Release);
+        self.wakeup.notify_all();
     }
 
     /// Block until the background worker thread exits.

@@ -61,11 +61,53 @@ struct ScopedResolutionState<'a> {
     cpp_types: Option<&'a cpp::TypeIndex>,
     context: &'a ResolutionContext,
     visibility_filter: Option<&'a VisibilityFilterFn>,
+    preferred_files: &'a HashSet<FileId>,
+    source_is_test: bool,
+    source_parent: Option<&'a String>,
+    candidate_cache: &'a mut HashMap<String, Vec<SymbolDef>>,
+    file_path_cache: &'a mut HashMap<FileId, String>,
+}
+
+/// Per-closure memoization state for Semi-Naive incremental resolution across
+/// fixed-point expansion iterations.
+///
+/// Reuses per-file [`ResolutionContext`], loaded references, file path lookups,
+/// and settled file-local resolutions (S1 builtins & S2–S4 same-file exact
+/// matches) while re-evaluating cross-file S5/S6/C++/unresolved references when
+/// newly extracted files enter the store or when a visibility filter is applied.
+#[derive(Default)]
+pub struct ClosureResolutionCache {
+    files: HashMap<FileId, CachedClosureFile>,
+    file_path_cache: HashMap<FileId, String>,
+    cpp_types: Option<cpp::TypeIndex>,
+    last_had_visibility_filter: Option<bool>,
+}
+
+struct CachedClosureFile {
+    ctx: ResolutionContext,
+    refs: Vec<ReferenceUse>,
     preferred_files: HashSet<FileId>,
     source_is_test: bool,
     source_parent: Option<String>,
-    candidate_cache: &'a mut HashMap<String, Vec<SymbolDef>>,
-    file_path_cache: &'a mut HashMap<FileId, String>,
+    /// References deterministically settled by same-file context alone (S1
+    /// builtin or S2/S3/S4 same-file ExactMatch). Neither additional files nor
+    /// cross-file visibility filters can alter their result.
+    settled_local_refs: HashSet<ReferenceId>,
+    /// Most recent resolution persisted for each reference within this closure
+    /// (`(target_symbol_id, strategy, confidence_bits)`), preventing redundant
+    /// duplicate row inserts across iterations when the target is unchanged.
+    last_written: HashMap<ReferenceId, (SymbolId, ResolutionStrategy, u32)>,
+}
+
+impl ClosureResolutionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of files currently cached in this closure resolution session.
+    pub fn cached_file_count(&self) -> usize {
+        self.files.len()
+    }
 }
 
 pub mod builtins;
@@ -272,13 +314,13 @@ fn is_builtin_reference(reference: &ReferenceUse, language: Language) -> bool {
     builtin
 }
 
-/// Run contextual Strategies 2–5: scope-local, container-local, same-file
-/// exact, and import resolution. Builtins are terminal and must be rejected by
-/// the caller before this function. Returns `None` to fall through to Strategy 6.
-pub(crate) fn resolve_contextual_strategies(
+/// Run file-local contextual Strategies 2–4: scope-local, container-local,
+/// and same-file exact match. Depends solely on `ctx` (never on other files or
+/// cross-file visibility filters), so matches are permanently settled within a
+/// closure.
+pub(crate) fn resolve_local_strategies(
     reference: &ReferenceUse,
     ctx: &ResolutionContext,
-    import_resolver: &ImportResolver,
     name_matcher: &NameMatcher,
 ) -> Option<ResolvedTarget> {
     // Strategy 2: Scope-local exact match
@@ -342,6 +384,16 @@ pub(crate) fn resolve_contextual_strategies(
         }
     }
 
+    None
+}
+
+/// Run Strategy 5: import/include resolution (with re-export chain traversal).
+pub(crate) fn resolve_import_strategy(
+    reference: &ReferenceUse,
+    ctx: &ResolutionContext,
+    import_resolver: &ImportResolver,
+    name_matcher: &NameMatcher,
+) -> Option<ResolvedTarget> {
     // Strategy 5: Import/include resolution
     {
         let _timer = StrategyTimer::new(&S5_TIME_NS);
@@ -391,6 +443,19 @@ pub(crate) fn resolve_contextual_strategies(
     }
 
     None
+}
+
+/// Run contextual Strategies 2–5: scope-local, container-local, same-file
+/// exact, and import resolution. Builtins are terminal and must be rejected by
+/// the caller before this function. Returns `None` to fall through to Strategy 6.
+pub(crate) fn resolve_contextual_strategies(
+    reference: &ReferenceUse,
+    ctx: &ResolutionContext,
+    import_resolver: &ImportResolver,
+    name_matcher: &NameMatcher,
+) -> Option<ResolvedTarget> {
+    resolve_local_strategies(reference, ctx, name_matcher)
+        .or_else(|| resolve_import_strategy(reference, ctx, import_resolver, name_matcher))
 }
 
 fn should_run_fuzzy_fallback(name: &str) -> bool {
@@ -716,6 +781,12 @@ impl ReferenceResolver {
             store,
             global_index: None,
         }
+    }
+
+    /// Clear memoized import-resolution caches to keep memory bounded across
+    /// long-lived Focus/MCP sessions.
+    pub fn clear_import_caches(&self) {
+        self.import_resolver.clear_caches();
     }
 
     /// Resolve a pre-grouped map of references (file_id → references).
@@ -1436,59 +1507,150 @@ impl ReferenceResolver {
         visibility_filter: Option<&VisibilityFilterFn>,
         reference_kinds: Option<&HashSet<ReferenceKind>>,
     ) -> anyhow::Result<(Vec<(ReferenceUse, ResolvedTarget)>, ResolutionStats)> {
-        let mut by_file: HashMap<FileId, Vec<ReferenceUse>> = HashMap::new();
-        for fid in closure_files {
-            for r in self.store.find_references_by_file(fid)? {
-                if reference_kinds.is_some_and(|kinds| !kinds.contains(&r.kind)) {
-                    continue;
-                }
-                by_file.entry(r.file_id).or_default().push(r);
-            }
+        let mut cache = ClosureResolutionCache::new();
+        self.resolve_for_closure_incremental(
+            closure_id,
+            generation,
+            closure_files,
+            visibility_filter,
+            reference_kinds,
+            &mut cache,
+            true,
+        )
+    }
+
+    /// Semi-Naive incremental closure-scoped resolution.
+    ///
+    /// Reuses per-file [`ResolutionContext`], loaded references, and file path
+    /// lookups in `cache` across expansion iterations of the same closure.
+    /// References already settled by file-local strategies (S1 builtin and
+    /// S2–S4 same-file exact match) are skipped on subsequent rounds, while
+    /// cross-file S5/S6/C++/unresolved references are re-evaluated against
+    /// newly materialized files (skipping duplicate DB inserts when the
+    /// resolved target is unchanged).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_for_closure_incremental(
+        &mut self,
+        closure_id: &str,
+        generation: i64,
+        closure_files: &[FileId],
+        visibility_filter: Option<&VisibilityFilterFn>,
+        reference_kinds: Option<&HashSet<ReferenceKind>>,
+        cache: &mut ClosureResolutionCache,
+        db_changed: bool,
+    ) -> anyhow::Result<(Vec<(ReferenceUse, ResolvedTarget)>, ResolutionStats)> {
+        if reference_kinds.is_some_and(HashSet::is_empty) || closure_files.is_empty() {
+            return Ok((Vec::new(), ResolutionStats::default()));
         }
 
-        let total_refs: usize = by_file.values().map(|v| v.len()).sum();
+        let has_visibility = visibility_filter.is_some();
+        let mut new_file_added = false;
+        let mut stats = ResolutionStats::default();
 
-        let mut stats = ResolutionStats {
-            total_refs,
-            ..Default::default()
-        };
-
-        let mut resolved_pairs: Vec<(ReferenceUse, ResolvedTarget)> = Vec::new();
-        let mut scoped_candidate_cache: HashMap<String, Vec<SymbolDef>> = HashMap::new();
-        let mut scoped_file_path_cache: HashMap<FileId, String> = HashMap::new();
-        let mut batch: Vec<StagedResolutionRow> = Vec::new();
-        let batch_size = 500;
-
-        let mut cpp_types = None;
-        for (file_id, refs) in &by_file {
-            let ctx = match ResolutionContext::build(&self.store, *file_id) {
+        // Load references and ResolutionContext only for files entering the closure.
+        for &fid in closure_files {
+            if cache.files.contains_key(&fid) {
+                continue;
+            }
+            let ctx = match ResolutionContext::build(&self.store, fid) {
                 Ok(c) => c,
                 Err(e) => {
                     stats.add_warning(format!("failed to build context: {e}"));
                     continue;
                 }
             };
-            let preferred = self.import_resolver.collect_imported_file_ids(&ctx.imports);
+            let mut refs = Vec::new();
+            for r in self.store.find_references_by_file(&fid)? {
+                if reference_kinds.is_some_and(|kinds| !kinds.contains(&r.kind)) {
+                    continue;
+                }
+                refs.push(r);
+            }
+            let preferred_files = self.import_resolver.collect_imported_file_ids(&ctx.imports);
             let source_is_test = is_explicit_test_path(&ctx.file.path);
             let source_parent = std::path::Path::new(&ctx.file.path)
                 .parent()
                 .map(|path| path.to_string_lossy().to_string());
-            if ctx.file.language == Language::Cpp && cpp_types.is_none() {
-                cpp_types = Some(cpp::TypeIndex::build(&self.store)?);
+            cache.file_path_cache.insert(fid, ctx.file.path.clone());
+            cache.files.insert(
+                fid,
+                CachedClosureFile {
+                    ctx,
+                    refs,
+                    preferred_files,
+                    source_is_test,
+                    source_parent,
+                    settled_local_refs: HashSet::new(),
+                    last_written: HashMap::new(),
+                },
+            );
+            new_file_added = true;
+        }
+
+        let store_updated = db_changed || new_file_added;
+        if store_updated {
+            // Newly materialized files or resolution_symbols can resolve
+            // previously missed imports or add C++ type declarations.
+            self.import_resolver.clear_caches();
+            cache.cpp_types = None;
+        }
+
+        // Fast short-circuit: nothing changed in the DB and visibility filter
+        // mode matches the previous pass.
+        if !store_updated && cache.last_had_visibility_filter == Some(has_visibility) {
+            return Ok((Vec::new(), stats));
+        }
+
+        // Refresh imported file preferences for previously cached files when
+        // new files have appeared in `files`.
+        if store_updated {
+            for &fid in closure_files {
+                if let Some(cached) = cache.files.get_mut(&fid) {
+                    cached.preferred_files = self
+                        .import_resolver
+                        .collect_imported_file_ids(&cached.ctx.imports);
+                }
             }
+        }
+
+        let needs_cpp = closure_files.iter().any(|fid| {
+            cache
+                .files
+                .get(fid)
+                .is_some_and(|cached| cached.ctx.file.language == Language::Cpp)
+        });
+        if needs_cpp && cache.cpp_types.is_none() {
+            cache.cpp_types = Some(cpp::TypeIndex::build(&self.store)?);
+        }
+
+        let mut resolved_pairs: Vec<(ReferenceUse, ResolvedTarget)> = Vec::new();
+        let mut scoped_candidate_cache: HashMap<String, Vec<SymbolDef>> = HashMap::new();
+        let mut batch: Vec<StagedResolutionRow> = Vec::new();
+        let batch_size = 500;
+
+        for &file_id in closure_files {
+            let Some(cached) = cache.files.get_mut(&file_id) else {
+                continue;
+            };
+            stats.total_refs += cached.refs.len();
             let mut scoped_state = ScopedResolutionState {
-                cpp_types: cpp_types.as_ref(),
-                context: &ctx,
+                cpp_types: cache.cpp_types.as_ref(),
+                context: &cached.ctx,
                 visibility_filter,
-                preferred_files: preferred,
-                source_is_test,
-                source_parent,
+                preferred_files: &cached.preferred_files,
+                source_is_test: cached.source_is_test,
+                source_parent: cached.source_parent.as_ref(),
                 candidate_cache: &mut scoped_candidate_cache,
-                file_path_cache: &mut scoped_file_path_cache,
+                file_path_cache: &mut cache.file_path_cache,
             };
 
-            for reference in refs {
-                let implicit = cpp::implicit_calls(reference, &ctx, cpp_types.as_ref());
+            for reference in &cached.refs {
+                if cached.settled_local_refs.contains(&reference.id) {
+                    continue;
+                }
+
+                let implicit =
+                    cpp::implicit_calls(reference, &cached.ctx, cache.cpp_types.as_ref());
                 let mut permitted = true;
                 for target in implicit {
                     if visibility_filter.is_none_or(|filter| {
@@ -1503,32 +1665,47 @@ impl ReferenceResolver {
                         permitted = false;
                     }
                 }
-                let target = permitted
-                    .then(|| self.resolve_one_scoped(reference, &mut scoped_state))
-                    .flatten();
+                let (target, settled_local) = if permitted {
+                    self.resolve_one_scoped_tracked(reference, &mut scoped_state)
+                } else {
+                    (None, false)
+                };
+                if settled_local {
+                    cached.settled_local_refs.insert(reference.id);
+                }
+
                 match target {
                     Some(target) => {
-                        let (resolution_scope, coverage_tier) = scope_and_tier(&target);
-                        let semantic_confidence =
-                            confidence_to_semantic(target.confidence.as_f32() as f64);
-                        let provenance_str = format!(
-                            "{}:{}:{}",
-                            ctx.file.path,
-                            target.strategy.as_str(),
-                            target.provenance.as_str()
+                        let sig = (
+                            target.symbol_id,
+                            target.strategy,
+                            target.confidence.as_f32().to_bits(),
                         );
+                        let changed = cached.last_written.get(&reference.id) != Some(&sig);
+                        if changed {
+                            let (resolution_scope, coverage_tier) = scope_and_tier(&target);
+                            let semantic_confidence =
+                                confidence_to_semantic(target.confidence.as_f32() as f64);
+                            let provenance_str = format!(
+                                "{}:{}:{}",
+                                cached.ctx.file.path,
+                                target.strategy.as_str(),
+                                target.provenance.as_str()
+                            );
 
-                        batch.push((
-                            closure_id.to_string(),
-                            generation,
-                            reference.id.as_bytes().to_vec(),
-                            resolution_scope.to_string(),
-                            Some(target.symbol_id.as_bytes().to_vec()),
-                            coverage_tier.to_string(),
-                            semantic_confidence,
-                            target.strategy.as_str().to_string(),
-                            Some(provenance_str),
-                        ));
+                            batch.push((
+                                closure_id.to_string(),
+                                generation,
+                                reference.id.as_bytes().to_vec(),
+                                resolution_scope.to_string(),
+                                Some(target.symbol_id.as_bytes().to_vec()),
+                                coverage_tier.to_string(),
+                                semantic_confidence,
+                                target.strategy.as_str().to_string(),
+                                Some(provenance_str),
+                            ));
+                            cached.last_written.insert(reference.id, sig);
+                        }
 
                         resolved_pairs.push((reference.clone(), target.clone()));
                         stats.resolved += 1;
@@ -1557,20 +1734,22 @@ impl ReferenceResolver {
             stats.add_warning(format!("batch insert failed: {e}"));
         }
 
+        cache.last_had_visibility_filter = Some(has_visibility);
         Ok((resolved_pairs, stats))
     }
 
-    /// Resolve a single reference for scoped closure resolution.
-    ///
-    /// Same 6-strategy pipeline as [`resolve_one`], but strategy 6
-    /// (project-wide name search) applies an optional visibility filter.
-    fn resolve_one_scoped(
+    /// Resolve a single reference for scoped closure resolution, returning
+    /// `(target, settled_local)` where `settled_local == true` guarantees the
+    /// outcome depends solely on the reference's own file (S1 builtin or S2–S4
+    /// same-file exact match) and cannot change when additional files enter
+    /// the closure or when a cross-file visibility filter is applied.
+    fn resolve_one_scoped_tracked(
         &self,
         reference: &ReferenceUse,
         state: &mut ScopedResolutionState<'_>,
-    ) -> Option<ResolvedTarget> {
+    ) -> (Option<ResolvedTarget>, bool) {
         if is_builtin_reference(reference, state.context.file.language) {
-            return None;
+            return (None, true);
         }
 
         if state.context.file.language == Language::Cpp && reference.kind == ReferenceKind::Call {
@@ -1591,24 +1770,33 @@ impl ReferenceResolver {
                 })
                 .cloned()
                 .collect();
-            return cpp::resolve_call(
-                reference,
-                state.context,
-                &visible_candidates,
-                &state.preferred_files,
-                state.cpp_types,
-            )
-            .ok();
+            return (
+                cpp::resolve_call(
+                    reference,
+                    state.context,
+                    &visible_candidates,
+                    state.preferred_files,
+                    state.cpp_types,
+                )
+                .ok(),
+                false,
+            );
         }
 
-        // Contextual strategies 2-5 are shared with resolve_one_core.
-        if let Some(result) = resolve_contextual_strategies(
+        // File-local strategies 2–4 are permanently settled within the closure.
+        if let Some(result) = resolve_local_strategies(reference, state.context, &self.name_matcher)
+        {
+            return (Some(result), true);
+        }
+
+        // Strategy 5: Import/include resolution (may benefit from newly loaded files).
+        if let Some(result) = resolve_import_strategy(
             reference,
             state.context,
             &self.import_resolver,
             &self.name_matcher,
         ) {
-            return Some(result);
+            return (Some(result), false);
         }
 
         // Strategy 6: indexed exact-name lookup with closure-local caching.
@@ -1658,7 +1846,7 @@ impl ReferenceResolver {
                             !state.preferred_files.is_empty()
                                 && !state.preferred_files.contains(&symbol.file_id),
                         ),
-                        proximity_tier(state.source_parent.as_ref(), candidate_parent.as_ref()),
+                        proximity_tier(state.source_parent, candidate_parent.as_ref()),
                         candidate_path,
                         symbol.qualified_name.clone(),
                         symbol.id,
@@ -1669,16 +1857,19 @@ impl ReferenceResolver {
             if let Some((_, _, _, _, symbol_id)) = ranked.into_iter().next() {
                 S6_COUNT.fetch_add(1, Ordering::Relaxed);
                 S6_EXACT_COUNT.fetch_add(1, Ordering::Relaxed);
-                return Some(ResolvedTarget {
-                    symbol_id,
-                    confidence: Confidence::certain(),
-                    strategy: ResolutionStrategy::NameOnly,
-                    provenance: Provenance::Heuristic,
-                });
+                return (
+                    Some(ResolvedTarget {
+                        symbol_id,
+                        confidence: Confidence::certain(),
+                        strategy: ResolutionStrategy::NameOnly,
+                        provenance: Provenance::Heuristic,
+                    }),
+                    false,
+                );
             }
         }
         MISS_COUNT.fetch_add(1, Ordering::Relaxed);
-        None
+        (None, false)
     }
 
     /// Flush pending resolution updates to the store in batch.
@@ -2723,5 +2914,153 @@ function other() { return "no call"; }
             .resolve_all_parallel(store, None, None)
             .expect("resolve_all_parallel should succeed");
         assert!(stats.resolved > 0, "should resolve cross-file import");
+    }
+
+    #[test]
+    fn semi_naive_incremental_closure_resolution_matches_full_recomputation() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.init_schema().unwrap();
+        let ts = create_frontend(Language::TypeScript).unwrap();
+
+        let file_a_id = FileId::generate("src/a.ts");
+        let file_b_id = FileId::generate("src/b.ts");
+        let file_c_id = FileId::generate("src/c.ts");
+
+        let src_a = r#"import { midFn } from './b';
+function localHelper(): number { return 1; }
+export function entry(): number {
+    localHelper();
+    midFn();
+    return leafFn();
+}
+"#;
+        let src_b = r#"import { leafFn } from './c';
+export function midFn(): number {
+    return leafFn();
+}
+"#;
+        let src_c = r#"function privateHelper(): number { return 41; }
+export function leafFn(): number { return privateHelper() + 1; }
+"#;
+
+        let facts_a =
+            extract_full(&ts, file_a_id, &PathBuf::from("src/a.ts"), src_a, "ha").unwrap();
+        let facts_b =
+            extract_full(&ts, file_b_id, &PathBuf::from("src/b.ts"), src_b, "hb").unwrap();
+        let facts_c =
+            extract_full(&ts, file_c_id, &PathBuf::from("src/c.ts"), src_c, "hc").unwrap();
+
+        let kinds: HashSet<ReferenceKind> = [ReferenceKind::Call].into_iter().collect();
+        let vis_filter: Box<VisibilityFilterFn> =
+            Box::new(|sym: &SymbolDef, from_file: FileId| sym.file_id == from_file || sym.exported);
+
+        // Multi-round Semi-Naive incremental build (files enter the store round by round)
+        store.insert_closure_generation("cl_inc").unwrap();
+        let mut inc_resolver = ReferenceResolver::new(store.clone());
+        let mut cache = ClosureResolutionCache::new();
+
+        // Round 0: only file A exists
+        store.insert_file_facts(&facts_a).unwrap();
+        inc_resolver
+            .resolve_for_closure_incremental(
+                "cl_inc",
+                0,
+                &[file_a_id],
+                Some(vis_filter.as_ref()),
+                Some(&kinds),
+                &mut cache,
+                true,
+            )
+            .unwrap();
+        assert_eq!(cache.cached_file_count(), 1);
+
+        // Round 1: file B enters store
+        store.insert_file_facts(&facts_b).unwrap();
+        inc_resolver
+            .resolve_for_closure_incremental(
+                "cl_inc",
+                1,
+                &[file_a_id, file_b_id],
+                None,
+                Some(&kinds),
+                &mut cache,
+                true,
+            )
+            .unwrap();
+        assert_eq!(cache.cached_file_count(), 2);
+
+        // Round 2: file C enters store
+        store.insert_file_facts(&facts_c).unwrap();
+        inc_resolver
+            .resolve_for_closure_incremental(
+                "cl_inc",
+                2,
+                &[file_a_id, file_b_id, file_c_id],
+                None,
+                Some(&kinds),
+                &mut cache,
+                true,
+            )
+            .unwrap();
+        // Final visibility-filtered pass (no new DB facts)
+        inc_resolver
+            .resolve_for_closure_incremental(
+                "cl_inc",
+                2,
+                &[file_a_id, file_b_id, file_c_id],
+                Some(vis_filter.as_ref()),
+                Some(&kinds),
+                &mut cache,
+                false,
+            )
+            .unwrap();
+        assert_eq!(cache.cached_file_count(), 3);
+        store.make_all_staged_resolutions_visible("cl_inc").unwrap();
+
+        // Baseline: fresh single-pass full resolution over [A, B, C]
+        store.insert_closure_generation("cl_full").unwrap();
+        let mut full_resolver = ReferenceResolver::new(store.clone());
+        full_resolver
+            .resolve_for_closure_kinds(
+                "cl_full",
+                0,
+                &[file_a_id, file_b_id, file_c_id],
+                Some(vis_filter.as_ref()),
+                Some(&kinds),
+            )
+            .unwrap();
+        store
+            .make_all_staged_resolutions_visible("cl_full")
+            .unwrap();
+
+        let normalize = |closure_id: &str| -> HashMap<Vec<u8>, (Vec<u8>, String, String, String)> {
+            store
+                .get_visible_resolutions_for_closure(closure_id)
+                .unwrap()
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.reference_id,
+                        (
+                            r.target_symbol_id,
+                            r.resolution_strategy,
+                            r.semantic_confidence,
+                            r.coverage_tier,
+                        ),
+                    )
+                })
+                .collect()
+        };
+
+        let inc_map = normalize("cl_inc");
+        let full_map = normalize("cl_full");
+        assert!(
+            inc_map.len() >= 4,
+            "expected same-file + imported + cross-file call resolutions, got {inc_map:?}"
+        );
+        assert_eq!(
+            inc_map, full_map,
+            "Semi-Naive incremental closure resolution must exactly match full recomputation"
+        );
     }
 }

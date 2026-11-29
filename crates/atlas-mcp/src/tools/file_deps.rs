@@ -11,7 +11,9 @@ impl ToolRouter {
     /// Handle `file_dependencies` tool — resolve file_path → file_id,
     /// dispatch by `direction`.
     pub(crate) fn handle_file_dependencies(&self, args: &Value) -> (String, bool) {
-        let file_path = get_str(args, "file_path");
+        let file_path = get_str_opt(args, "file_path")
+            .or_else(|| get_str_opt(args, "file"))
+            .unwrap_or("");
         if file_path.is_empty() {
             return ("Missing required 'file_path' parameter".to_string(), true);
         }
@@ -35,15 +37,11 @@ impl ToolRouter {
             );
         }
 
-        // Resolve file_path to file_id for sub-handlers
+        // Resolve file_path to file_id across indexed files, file_inventory, or cold disk file.
         let clean = file_path.trim_start_matches("./").trim_start_matches('/');
-        let file_id = {
-            let active = self.project();
-            match active.store.resolve_file_id(&active.root, clean) {
-                Ok(Some(id)) => id,
-                Ok(None) => return (format!("File not found: {file_path}"), true),
-                Err(e) => return (format!("Failed to resolve file: {e}"), true),
-            }
+        let file_id = match self.resolve_or_register_project_file_id(clean) {
+            Some(id) => id,
+            None => return (format!("File not found: {file_path}"), true),
         };
 
         if is_manifest {

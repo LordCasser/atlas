@@ -32,7 +32,7 @@
 //! - `symbol_edge_candidates` — candidate graph edges (Medium/Low confidence)
 
 /// Current schema version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 /// Complete DDL for a fresh database.
 pub const SCHEMA_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS files (
@@ -521,9 +521,8 @@ CREATE TABLE IF NOT EXISTS symbol_edge_candidates (
     created_at          TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- File inventory for lightweight first-time discovery (Tier 0 bootstrap).
--- Populated by bounded Focus bootstrap/discovery with cheap stat() data.
--- No content_hash until fingerprinting (Tier 0.5).
+-- File inventory for lightweight first-time discovery (Tier 0 bootstrap) and
+-- persisted 256-byte dual-mode TokenBloom pre-filter bitmaps (Tier 1).
 CREATE TABLE IF NOT EXISTS file_inventory (
     file_id BLOB PRIMARY KEY,
     path TEXT NOT NULL,
@@ -534,26 +533,14 @@ CREATE TABLE IF NOT EXISTS file_inventory (
     dev INTEGER NOT NULL,
     discovered_at TIMESTAMP DEFAULT (datetime('now')),
     content_hash TEXT,
-    last_fingerprinted_at TIMESTAMP
+    last_fingerprinted_at TIMESTAMP,
+    token_bloom BLOB,
+    bloom_mtime INTEGER,
+    bloom_size INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_file_inventory_path
     ON file_inventory(path);
-
--- Symbol hint index for fast lookup (Tier 1 bootstrap).
--- These are hints, not definitive truth. Missing from hints != not found.
-CREATE TABLE IF NOT EXISTS symbol_hints (
-    name TEXT NOT NULL,
-    file_id BLOB NOT NULL,
-    kind TEXT NOT NULL,
-    line INTEGER NOT NULL,
-    confidence REAL NOT NULL DEFAULT 0.9,
-    source TEXT NOT NULL DEFAULT 'manifest',
-    freshness TEXT NOT NULL DEFAULT (datetime('now')),
-    PRIMARY KEY (name, file_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_symbol_hints_name ON symbol_hints(name);
 
 -- --- Indexes ---
 
@@ -734,8 +721,19 @@ mod tests {
         assert!(tables.contains(&"closure_coverage".to_string()));
         assert!(tables.contains(&"reference_resolutions".to_string()));
         assert!(tables.contains(&"symbol_edge_candidates".to_string()));
-        // Bootstrap tables (Tier 0 + Tier 1)
+        // Bootstrap inventory table (Schema v6: token_bloom replaces symbol_hints)
         assert!(tables.contains(&"file_inventory".to_string()));
-        assert!(tables.contains(&"symbol_hints".to_string()));
+        assert!(!tables.contains(&"symbol_hints".to_string()));
+
+        let inv_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(file_inventory)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(inv_cols.contains(&"token_bloom".to_string()));
+        assert!(inv_cols.contains(&"bloom_mtime".to_string()));
+        assert!(inv_cols.contains(&"bloom_size".to_string()));
     }
 }

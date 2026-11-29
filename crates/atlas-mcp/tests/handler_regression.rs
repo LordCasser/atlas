@@ -799,7 +799,7 @@ fn handler_search_cold_scope_tracks_background_work_and_converges() {
 }
 
 #[test]
-fn handler_search_partial_hit_without_tracker_reports_terminal_gap() {
+fn handler_search_cold_single_hit_returns_complete_via_exhaustive_prefilter() {
     let temp_dir = std::env::temp_dir().join("atlas_hdlr_search_retry_single_hit");
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir).expect("create temp dir");
@@ -824,22 +824,23 @@ fn handler_search_partial_hit_without_tracker_reports_terminal_gap() {
     );
     assert!(
         !err,
-        "partial cold search with one hit should return a bounded result: {resp:.300}"
+        "cold search with single match under sync cap should complete: {resp:.300}"
     );
-    assert_eq!(resp["coverage"]["state"], "partial");
+    assert_eq!(resp["coverage"]["state"], "complete", "{resp:.300}");
+    assert_eq!(resp["total"], 1, "{resp:.300}");
     assert!(
         resp.get("background_refinement").is_none(),
-        "partial search should not expose legacy background_refinement: {resp:.300}"
+        "search should not expose legacy background_refinement: {resp:.300}"
     );
     assert!(resp.get("precision").is_none());
     assert!(resp["analysis"].get("retry_after_ms").is_none());
-    assert_eq!(resp["gaps"][0]["reason"], "closure_boundary");
+    assert!(resp.get("gaps").is_none());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
-fn handler_search_partial_no_hit_reports_terminal_gap() {
+fn handler_search_cold_no_hit_returns_complete_via_exhaustive_prefilter() {
     let temp_dir = std::env::temp_dir().join("atlas_hdlr_search_no_hit_retry");
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir).expect("create temp dir");
@@ -863,16 +864,88 @@ fn handler_search_partial_no_hit_reports_terminal_gap() {
     );
     assert!(
         !err,
-        "partial cold no-hit search should return a bounded terminal response: {resp:.300}"
+        "cold no-hit search with exhaustive inventory should complete: {resp:.300}"
     );
-    assert_eq!(resp["coverage"]["state"], "partial");
+    assert_eq!(resp["coverage"]["state"], "complete", "{resp:.300}");
+    assert_eq!(resp["total"], 0, "{resp:.300}");
     assert!(resp["analysis"].get("retry_after_ms").is_none());
-    assert_eq!(resp["gaps"][0]["reason"], "closure_boundary");
+    assert!(resp.get("gaps").is_none());
     assert!(
         resp.get("background_refinement").is_none(),
-        "partial no-hit search should not expose legacy background_refinement: {resp:.300}"
+        "no-hit search should not expose legacy background_refinement: {resp:.300}"
     );
     assert!(resp.get("precision").is_none());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn handler_search_partial_unreadable_inventory_reports_terminal_gap() {
+    let temp_dir = std::env::temp_dir().join("atlas_hdlr_search_terminal_gap");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    std::fs::write(
+        temp_dir.join("present.c"),
+        "void terminal_gap_target(void) {}\n",
+    )
+    .expect("write present file");
+    let ghost_path = temp_dir.join("ghost.c");
+    std::fs::write(&ghost_path, "void terminal_gap_target(void) {}\n").expect("write ghost file");
+
+    let store = Arc::new(Store::open_in_memory().expect("open_in_memory"));
+    store.init_schema().expect("init_schema");
+    atlas_engine::seed_file_inventory_from_scope(&store, &temp_dir, "").expect("seed inventory");
+    // Remove ghost.c after inventory discovery so scan_candidates observes an
+    // unreadable inventory boundary that background warming cannot materialize.
+    std::fs::remove_file(&ghost_path).expect("remove ghost file");
+
+    let mut router = ToolRouter::new_empty(store, temp_dir.clone());
+    let (resp, err) = call_tool(
+        &mut router,
+        "search",
+        &json!({"query": "terminal_gap_target", "scope": "."}),
+    );
+    assert!(
+        !err,
+        "unreadable boundary search must stay non-error: {resp:.300}"
+    );
+    let terminal = resume_until_terminal(&mut router, resp);
+    assert_eq!(terminal["coverage"]["state"], "partial", "{terminal:.300}");
+    assert!(terminal["analysis"].get("retry_after_ms").is_none());
+    assert_eq!(terminal["gaps"][0]["reason"], "closure_boundary");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn handler_search_over_sync_cap_converges_to_complete() {
+    let temp_dir = std::env::temp_dir().join("atlas_hdlr_search_over_sync_cap");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    for ix in 0..36 {
+        std::fs::write(
+            temp_dir.join(format!("cold_{ix:02}.c")),
+            "void over_cap_cold_target(void) {}\n",
+        )
+        .expect("write cold file");
+    }
+
+    let store = Arc::new(Store::open_in_memory().expect("open_in_memory"));
+    store.init_schema().expect("init_schema");
+    let mut router = ToolRouter::new_empty(store, temp_dir.clone());
+
+    let (resp, err) = call_tool(
+        &mut router,
+        "search",
+        &json!({"query": "over_cap_cold_target", "scope": ".", "limit": 50}),
+    );
+    assert!(!err, "over-cap cold search failed: {resp:.300}");
+    let terminal = resume_until_terminal(&mut router, resp);
+    assert_eq!(terminal["coverage"]["state"], "complete", "{terminal:.300}");
+    assert_eq!(terminal["total"], 36, "{terminal:.300}");
+    assert!(terminal.get("gaps").is_none());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

@@ -1815,10 +1815,10 @@ impl CfgContext<'_> {
             if self.edges.len() > first_edge {
                 self.retag_edge(first_edge, CfgEdgeKind::CaseBranch);
             }
-            if let Some(tail) = self.prev_node_id.take() {
-                if !tails.contains(&tail) {
-                    tails.push(tail);
-                }
+            if let Some(tail) = self.prev_node_id.take()
+                && !tails.contains(&tail)
+            {
+                tails.push(tail);
             }
         }
         let join = self.add_node(CfgNodeKind::Join, node.start_byte() as u32 + 1, None);
