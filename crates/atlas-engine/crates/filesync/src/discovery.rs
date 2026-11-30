@@ -433,6 +433,7 @@ fn discover_bounded_parallel(
 fn build_walker(project_root: &Path, walk_root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(walk_root);
     builder
+        .current_dir(project_root)
         .hidden(false)
         .follow_links(false)
         .parents(false)
@@ -443,9 +444,10 @@ fn build_walker(project_root: &Path, walk_root: &Path) -> WalkBuilder {
         .require_git(false)
         .add_custom_ignore_filename(".atlasignore");
 
-    // Load `.git/info/exclude` from project root if present.
-    let git_exclude = project_root.join(".git").join("info").join("exclude");
-    if git_exclude.is_file() {
+    // Load `info/exclude` from the resolved Git common directory (supports
+    // standard `.git` directories, linked worktrees via `.git` pointer +
+    // `commondir`, and submodules / `--separate-git-dir` checkouts).
+    if let Some(git_exclude) = resolve_git_exclude_path(project_root) {
         builder.add_ignore(git_exclude);
     }
 
@@ -464,6 +466,7 @@ fn build_walker(project_root: &Path, walk_root: &Path) -> WalkBuilder {
             ancestors.push(cur.clone());
         }
         for dir in ancestors {
+            builder.current_dir(&dir);
             let gi = dir.join(".gitignore");
             if gi.is_file() {
                 builder.add_ignore(gi);
@@ -489,6 +492,67 @@ fn build_walker(project_root: &Path, walk_root: &Path) -> WalkBuilder {
     });
 
     builder
+}
+
+/// Resolve the Git common directory (`$GIT_COMMON_DIR`) for `project_root`.
+///
+/// Supports standard `.git` directories, linked worktrees (`.git` pointer file
+/// and `commondir`), and submodules or `--separate-git-dir` checkouts (`.git`
+/// pointer file without `commondir`).
+fn resolve_git_common_dir(project_root: &Path) -> Option<PathBuf> {
+    let dot_git = project_root.join(".git");
+    let metadata = std::fs::metadata(&dot_git).ok()?;
+    if metadata.is_dir() {
+        return Some(dot_git);
+    }
+    if !metadata.is_file() {
+        return None;
+    }
+
+    let gitfile = std::fs::read_to_string(&dot_git).ok()?;
+    let raw_gitdir = gitfile
+        .lines()
+        .next()?
+        .strip_prefix("gitdir:")?
+        .trim_start_matches([' ', '\t']);
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+
+    let gitdir_path = Path::new(raw_gitdir);
+    let git_dir = if gitdir_path.is_absolute() {
+        gitdir_path.to_path_buf()
+    } else {
+        project_root.join(gitdir_path)
+    };
+    if !git_dir.is_dir() {
+        return None;
+    }
+
+    let commondir_file = git_dir.join("commondir");
+    if commondir_file.is_file() {
+        let commondir_raw = std::fs::read_to_string(&commondir_file).ok()?;
+        let raw_commondir = commondir_raw.lines().next()?;
+        if raw_commondir.is_empty() {
+            return None;
+        }
+        let commondir_path = Path::new(raw_commondir);
+        let common_dir = if commondir_path.is_absolute() {
+            commondir_path.to_path_buf()
+        } else {
+            git_dir.join(commondir_path)
+        };
+        return common_dir.is_dir().then_some(common_dir);
+    }
+
+    Some(git_dir)
+}
+
+fn resolve_git_exclude_path(project_root: &Path) -> Option<PathBuf> {
+    let exclude = resolve_git_common_dir(project_root)?
+        .join("info")
+        .join("exclude");
+    exclude.is_file().then_some(exclude)
 }
 
 fn entry_to_discovered(
@@ -935,6 +999,226 @@ mod tests {
             );
             assert_eq!(normal, bounded);
             assert!(complete);
+        }
+    }
+
+    #[test]
+    fn linked_worktree_respects_common_git_info_exclude() {
+        let base = tempfile::tempdir().unwrap();
+        let main_root = base.path().join("main");
+        let common_git = main_root.join(".git");
+        std::fs::create_dir_all(common_git.join("info")).unwrap();
+        std::fs::write(
+            common_git.join("info/exclude"),
+            "local_scratch.ts\n/root_only.ts\nsrc/nested_scratch.ts\n",
+        )
+        .unwrap();
+
+        // Worktree 1: absolute gitdir + relative commondir (standard `git worktree add`).
+        let wt_abs_gitdir = common_git.join("worktrees/wt-abs");
+        std::fs::create_dir_all(&wt_abs_gitdir).unwrap();
+        std::fs::write(wt_abs_gitdir.join("commondir"), "../..\n").unwrap();
+        let wt_abs_root = base.path().join("wt-abs");
+        std::fs::create_dir_all(&wt_abs_root).unwrap();
+        std::fs::write(
+            wt_abs_root.join(".git"),
+            format!("gitdir: {}\n", wt_abs_gitdir.display()),
+        )
+        .unwrap();
+
+        // Worktree 2: relative gitdir + absolute commondir (`--relative-paths`).
+        let wt_rel_gitdir = common_git.join("worktrees/wt-rel");
+        std::fs::create_dir_all(&wt_rel_gitdir).unwrap();
+        std::fs::write(
+            wt_rel_gitdir.join("commondir"),
+            format!("{}\n", common_git.display()),
+        )
+        .unwrap();
+        let wt_rel_root = base.path().join("wt-rel");
+        std::fs::create_dir_all(&wt_rel_root).unwrap();
+        std::fs::write(
+            wt_rel_root.join(".git"),
+            "gitdir: ../main/.git/worktrees/wt-rel\n",
+        )
+        .unwrap();
+
+        let expected_all = vec![
+            PathBuf::from("keep.ts"),
+            PathBuf::from("src/keep_sub.ts"),
+            PathBuf::from("src/root_only.ts"),
+        ];
+        let expected_src = vec![
+            PathBuf::from("src/keep_sub.ts"),
+            PathBuf::from("src/root_only.ts"),
+        ];
+
+        for (label, checkout) in [
+            ("main", &main_root),
+            ("wt-abs", &wt_abs_root),
+            ("wt-rel", &wt_rel_root),
+        ] {
+            std::fs::create_dir_all(checkout.join("src")).unwrap();
+            for rel in [
+                "keep.ts",
+                "local_scratch.ts",
+                "root_only.ts",
+                "src/keep_sub.ts",
+                "src/root_only.ts",
+                "src/nested_scratch.ts",
+            ] {
+                std::fs::write(checkout.join(rel), "export function item() {}\n").unwrap();
+            }
+
+            let mut discovered = discover_files(checkout, &DiscoveryConfig::default()).unwrap();
+            discovered.sort();
+            assert_eq!(discovered, expected_all, "{label}: discover_files mismatch");
+
+            let (mut bounded, complete) = discover_files_bounded(
+                checkout,
+                &DiscoveryConfig::default(),
+                100,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            bounded.sort();
+            assert!(complete, "{label}: bounded discovery should complete");
+            assert_eq!(
+                bounded, expected_all,
+                "{label}: discover_files_bounded mismatch"
+            );
+
+            let (scoped_entries, scoped_complete) = discover_files_with_metadata_bounded(
+                checkout,
+                Some("src"),
+                &DiscoveryConfig::default(),
+                100,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let mut scoped: Vec<PathBuf> = scoped_entries.into_iter().map(|e| e.path).collect();
+            scoped.sort();
+            assert!(scoped_complete, "{label}: scoped discovery should complete");
+            assert_eq!(
+                scoped, expected_src,
+                "{label}: scoped discovery should respect anchored info/exclude"
+            );
+        }
+    }
+
+    #[test]
+    fn separate_git_dir_and_malformed_git_file_handle_info_exclude() {
+        let base = tempfile::tempdir().unwrap();
+
+        // Submodule / --separate-git-dir: `.git` file without `commondir`.
+        let sep_git = base.path().join("external.git");
+        std::fs::create_dir_all(sep_git.join("info")).unwrap();
+        std::fs::write(sep_git.join("info/exclude"), "local_scratch.ts\n").unwrap();
+
+        let sub_root = base.path().join("submodule");
+        std::fs::create_dir_all(&sub_root).unwrap();
+        std::fs::write(sub_root.join(".git"), "gitdir: ../external.git\n").unwrap();
+        std::fs::write(sub_root.join("keep.ts"), "export function keep() {}\n").unwrap();
+        std::fs::write(
+            sub_root.join("local_scratch.ts"),
+            "export function skip() {}\n",
+        )
+        .unwrap();
+
+        let discovered = discover_files(&sub_root, &DiscoveryConfig::default()).unwrap();
+        assert_eq!(discovered, vec![PathBuf::from("keep.ts")]);
+
+        // Malformed `.git` pointer file must be ignored gracefully without failing discovery.
+        for bad_contents in ["garbage", "gitdir: ", "gitdir: /nonexistent/atlas/gitdir"] {
+            let bad_root = tempfile::tempdir().unwrap();
+            std::fs::write(bad_root.path().join(".git"), bad_contents).unwrap();
+            std::fs::write(
+                bad_root.path().join("keep.ts"),
+                "export function keep() {}\n",
+            )
+            .unwrap();
+            let files = discover_files(bad_root.path(), &DiscoveryConfig::default()).unwrap();
+            assert_eq!(files, vec![PathBuf::from("keep.ts")]);
+        }
+    }
+
+    #[test]
+    fn native_git_worktree_excludes_info_exclude_files() {
+        use std::process::Command;
+
+        let base = tempfile::tempdir().unwrap();
+        let main_root = base.path().join("main");
+        let wt_root = base.path().join("linked-wt");
+        std::fs::create_dir_all(&main_root).unwrap();
+
+        assert!(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&main_root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(main_root.join("keep.ts"), "export function keep() {}\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "keep.ts"])
+                .current_dir(&main_root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Atlas Test",
+                    "-c",
+                    "user.email=atlas@example.invalid",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&main_root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "-b",
+                    "wt-branch",
+                    wt_root.to_str().unwrap(),
+                ])
+                .current_dir(&main_root)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        std::fs::write(
+            main_root.join(".git/info/exclude"),
+            "local_scratch.ts\n/root_only.ts\n",
+        )
+        .unwrap();
+
+        for checkout in [&main_root, &wt_root] {
+            std::fs::write(
+                checkout.join("local_scratch.ts"),
+                "export function scratch() {}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                checkout.join("root_only.ts"),
+                "export function root_only() {}\n",
+            )
+            .unwrap();
+            let discovered = discover_files(checkout, &DiscoveryConfig::default()).unwrap();
+            assert_eq!(discovered, vec![PathBuf::from("keep.ts")]);
         }
     }
 }

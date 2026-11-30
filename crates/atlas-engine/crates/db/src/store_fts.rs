@@ -56,7 +56,7 @@ pub(crate) fn is_process_alive(pid: i64) -> bool {
         };
         // SAFETY: Win32 OpenProcess with query-only access right; handle closed immediately.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if !handle.is_null() {
+        if handle != 0 {
             unsafe { CloseHandle(handle) };
             true
         } else {

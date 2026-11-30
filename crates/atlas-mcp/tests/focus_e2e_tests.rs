@@ -562,3 +562,97 @@ fn cold_position_symbol_trace_and_search_symbol_ref_roundtrip() {
     assert!(!det_err, "symbol_ref roundtrip failed: {det_resp}");
     assert_eq!(det_resp["name"], "shared_name");
 }
+
+#[test]
+fn cold_mcp_search_in_linked_worktree_respects_git_info_exclude() {
+    use std::process::Command;
+
+    let base = tempfile::TempDir::new().expect("tempdir");
+    let main_root = base.path().join("main");
+    let wt_root = base.path().join("linked-wt");
+    std::fs::create_dir_all(&main_root).expect("mkdir main");
+
+    assert!(
+        Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&main_root)
+            .status()
+            .expect("git init")
+            .success()
+    );
+    std::fs::write(
+        main_root.join("keep.c"),
+        "int worktree_shared_symbol(void) { return 1; }\n",
+    )
+    .expect("write keep.c");
+    assert!(
+        Command::new("git")
+            .args(["add", "keep.c"])
+            .current_dir(&main_root)
+            .status()
+            .expect("git add")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=Atlas Test",
+                "-c",
+                "user.email=atlas@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "init",
+            ])
+            .current_dir(&main_root)
+            .status()
+            .expect("git commit")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "wt-search",
+                wt_root.to_str().expect("utf8 path"),
+            ])
+            .current_dir(&main_root)
+            .status()
+            .expect("git worktree add")
+            .success()
+    );
+
+    std::fs::write(main_root.join(".git/info/exclude"), "local_scratch.c\n")
+        .expect("write info/exclude");
+    std::fs::write(
+        wt_root.join("local_scratch.c"),
+        "int worktree_shared_symbol(void) { return 2; }\nint worktree_excluded_only(void) { return 3; }\n",
+    )
+    .expect("write local_scratch.c");
+
+    let mut router = setup_router(&wt_root);
+
+    let (excluded_resp, excluded_err) = call_tool(
+        &mut router,
+        "search",
+        &json!({"query": "worktree_excluded_only", "scope": ".", "limit": 10}),
+    );
+    assert!(!excluded_err, "search failed: {excluded_resp}");
+    assert_eq!(
+        excluded_resp["total"], 0,
+        "linked worktree must skip files excluded by common .git/info/exclude: {excluded_resp}"
+    );
+
+    let (shared_resp, shared_err) = call_tool(
+        &mut router,
+        "search",
+        &json!({"query": "worktree_shared_symbol", "scope": ".", "limit": 10}),
+    );
+    assert!(!shared_err, "search failed: {shared_resp}");
+    assert_eq!(shared_resp["total"], 1, "{shared_resp}");
+    assert_eq!(shared_resp["results"][0]["file"], "keep.c", "{shared_resp}");
+}
