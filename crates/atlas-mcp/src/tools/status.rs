@@ -80,6 +80,16 @@ impl ToolRouter {
             df
         };
 
+        let store_opts = self.project().store.open_options();
+        let sqlite_cache_mb = (store_opts.write_cache_kib / 1024).max(1) as u32;
+        let sqlite_mmap_mb = (store_opts.mmap_size_bytes / (1024 * 1024)) as u32;
+        let (open_slots, max_slots) = if let Some(reg) = self.project.registry() {
+            let (slots, _, max) = reg.list_slots();
+            (slots.len(), max)
+        } else {
+            (1, 1)
+        };
+
         let db_path = self.project().store.db_path().to_string_lossy().to_string();
 
         // ── SQLite cache diagnostics ──────────────────────────────────────
@@ -89,8 +99,8 @@ impl ToolRouter {
                 "storage_hierarchy": {
                     "model": "single persistent SQLite DB with transparent page cache",
                     "layers": {
-                        "l1_page_cache": "SQLite in-process page cache — transparent, 64 MB default, evicts least-recently-used pages",
-                        "l2_durable_db": "project/.atlas/atlas.db — WAL journal, 256 MB mmap, durable across restarts",
+                        "l1_page_cache": format!("SQLite in-process page cache — transparent, {sqlite_cache_mb} MB budget per store, evicts least-recently-used pages"),
+                        "l2_durable_db": format!("project/.atlas/atlas.db — WAL journal, {sqlite_mmap_mb} MB mmap cap, durable across restarts"),
                         "l3_focus_extraction": "on-demand structural extraction from source files when symbols are not yet indexed"
                     }
                 }
@@ -156,6 +166,8 @@ impl ToolRouter {
                     "atlas_version": env!("CARGO_PKG_VERSION"),
                     "tool_contract_version": 1,
                     "compiled_features": compiled_features(),
+                    "open_projects": open_slots,
+                    "max_open_projects": max_slots,
                 },
                 "language_capabilities": lang_caps,
             }))

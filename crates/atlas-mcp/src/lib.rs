@@ -25,7 +25,8 @@ use self::tools::ToolRouter;
 pub mod protocol;
 pub mod tools;
 
-const MAX_CONCURRENT_TOOL_CALLS: usize = 4;
+#[cfg(test)]
+const MAX_CONCURRENT_TOOL_CALLS: usize = tools::project_slot::DEFAULT_MAX_CONCURRENT_CALLS;
 const TOOL_CATALOG_TTL_MS: u64 = 300_000;
 const EXPLORE_TOOL_NAME: &str = "explore";
 const EXPLORE_CANDIDATE_INPUT_ID: &str = "explore_symbol_selection";
@@ -52,7 +53,10 @@ struct PreparedToolCall {
 
 struct PreparedAdapterToolCall {
     call: PreparedToolCall,
-    execution_router: Option<Arc<ToolRouter>>,
+    overlay_delete_verification: Option<(
+        std::path::PathBuf,
+        std::sync::Weak<tools::active_project::ActiveProject>,
+    )>,
 }
 
 impl std::fmt::Debug for PreparedAdapterToolCall {
@@ -60,7 +64,10 @@ impl std::fmt::Debug for PreparedAdapterToolCall {
         formatter
             .debug_struct("PreparedAdapterToolCall")
             .field("call", &self.call)
-            .field("has_execution_router", &self.execution_router.is_some())
+            .field(
+                "has_overlay_delete_verification",
+                &self.overlay_delete_verification.is_some(),
+            )
             .finish()
     }
 }
@@ -106,7 +113,7 @@ impl OverlayDeleteTarget {
 struct PendingOverlayDeleteConfirmation {
     tool_name: String,
     args: serde_json::Value,
-    execution_router: Arc<ToolRouter>,
+    project_weak: std::sync::Weak<tools::active_project::ActiveProject>,
     project_root: std::path::PathBuf,
     target: OverlayDeleteTarget,
     created_at: std::time::Instant,
@@ -125,7 +132,9 @@ struct PreparedQueryTask {
 }
 
 struct QueryTaskRun {
-    replay_router: Arc<ToolRouter>,
+    registry: Option<tools::project_slot::ProjectRegistry>,
+    project_root: std::path::PathBuf,
+    project_weak: std::sync::Weak<tools::active_project::ActiveProject>,
     blocking_gate: Arc<tokio::sync::Semaphore>,
     retry: RetryableQuery,
     tool_name: String,
@@ -186,24 +195,42 @@ fn protocol_supports_sep_2322(protocol_version: Option<&rmcp_model::ProtocolVers
 // Re-export for integration tests and diagnostics
 pub use protocol::Tool;
 pub use tools::make_all_tools;
+pub use tools::project_slot::McpServerConfig;
 
 /// The MCP server orchestrator.
 pub struct McpServer {
     initial_project: Option<(Arc<Store>, Workspace)>,
+    config: McpServerConfig,
 }
 
 impl McpServer {
     /// Create a new MCP server backed by the given store and workspace.
     pub fn new(store: Arc<Store>, workspace: Workspace) -> Self {
+        Self::new_with_config(store, workspace, McpServerConfig::default())
+    }
+
+    /// Create a new MCP server backed by the given store, workspace, and config.
+    pub fn new_with_config(
+        store: Arc<Store>,
+        workspace: Workspace,
+        config: McpServerConfig,
+    ) -> Self {
         Self {
             initial_project: Some((store, workspace)),
+            config: config.normalized(),
         }
     }
 
     /// Create a new MCP server without an active project.
     pub fn new_unopened() -> Self {
+        Self::new_unopened_with_config(McpServerConfig::default())
+    }
+
+    /// Create a new unopened MCP server with explicit multi-project configuration.
+    pub fn new_unopened_with_config(config: McpServerConfig) -> Self {
         Self {
             initial_project: None,
+            config: config.normalized(),
         }
     }
 
@@ -220,19 +247,47 @@ impl McpServer {
 
     /// Async serve loop driven by the official `rmcp` stdio transport.
     async fn serve_async(self) -> anyhow::Result<()> {
+        let idle_evict_secs = self.config.idle_snapshot_evict_secs;
         let service = match self.initial_project {
-            Some((store, workspace)) => AtlasMcpService::new(store, workspace.root().to_path_buf()),
-            None => AtlasMcpService::new_unopened(),
+            Some((store, workspace)) => {
+                AtlasMcpService::new_with_config(store, workspace.root().to_path_buf(), self.config)
+            }
+            None => AtlasMcpService::new_unopened_with_config(self.config),
+        };
+        let idle_sweep_handle = if idle_evict_secs > 0 {
+            let sweep_router = Arc::clone(&service.router);
+            Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+                // Skip the immediate first tick on startup.
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let r = Arc::clone(&sweep_router);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let evicted = r.evict_idle_snapshots();
+                        if evicted > 0 {
+                            tracing::info!(evicted, "Evicted idle in-memory project snapshots");
+                        }
+                    })
+                    .await;
+                }
+            }))
+        } else {
+            None
         };
 
         let running = service
             .serve(rmcp::transport::stdio())
             .await
             .map_err(|err| anyhow::anyhow!("MCP server initialize failed: {err}"))?;
-        running
+        let wait_res = running
             .waiting()
             .await
-            .map_err(|err| anyhow::anyhow!("MCP server task failed: {err}"))?;
+            .map_err(|err| anyhow::anyhow!("MCP server task failed: {err}"));
+        if let Some(handle) = idle_sweep_handle {
+            handle.abort();
+        }
+        wait_res?;
         Ok(())
     }
 }
@@ -241,25 +296,55 @@ impl McpServer {
 struct AtlasMcpService {
     router: Arc<ToolRouter>,
     blocking_gate: Arc<tokio::sync::Semaphore>,
+    /// Dedicated bounded gate for control-plane `project(open|close|list|refresh)`
+    /// so slow business queries filling `blocking_gate` can never starve or
+    /// deadlock `close`/`list`/`open`/`refresh`.
+    control_gate: Arc<tokio::sync::Semaphore>,
     task_manager: rmcp::task_manager::TaskManager,
     overlay_delete_confirmations:
         std::sync::Mutex<std::collections::HashMap<String, PendingOverlayDeleteConfirmation>>,
 }
 
 impl AtlasMcpService {
+    #[allow(dead_code)]
     fn new(store: Arc<Store>, project_root: std::path::PathBuf) -> Self {
+        Self::new_with_config(store, project_root, McpServerConfig::default())
+    }
+
+    fn new_with_config(
+        store: Arc<Store>,
+        project_root: std::path::PathBuf,
+        config: McpServerConfig,
+    ) -> Self {
+        let config = config.normalized();
+        let concurrency = config.max_concurrent_calls.max(1);
+        let control_concurrency = config.max_concurrent_calls.clamp(2, 4);
         Self {
-            router: Arc::new(ToolRouter::new_empty(store, project_root)),
-            blocking_gate: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS)),
+            router: Arc::new(ToolRouter::new_empty_with_config(
+                store,
+                project_root,
+                config,
+            )),
+            blocking_gate: Arc::new(tokio::sync::Semaphore::new(concurrency)),
+            control_gate: Arc::new(tokio::sync::Semaphore::new(control_concurrency)),
             task_manager: rmcp::task_manager::TaskManager::new(),
             overlay_delete_confirmations: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
+    #[allow(dead_code)]
     fn new_unopened() -> Self {
+        Self::new_unopened_with_config(McpServerConfig::default())
+    }
+
+    fn new_unopened_with_config(config: McpServerConfig) -> Self {
+        let config = config.normalized();
+        let concurrency = config.max_concurrent_calls.max(1);
+        let control_concurrency = config.max_concurrent_calls.clamp(2, 4);
         Self {
-            router: Arc::new(ToolRouter::new_unopened()),
-            blocking_gate: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS)),
+            router: Arc::new(ToolRouter::new_unopened_with_config(config)),
+            blocking_gate: Arc::new(tokio::sync::Semaphore::new(concurrency)),
+            control_gate: Arc::new(tokio::sync::Semaphore::new(control_concurrency)),
             task_manager: rmcp::task_manager::TaskManager::new(),
             overlay_delete_confirmations: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
@@ -357,14 +442,9 @@ impl AtlasMcpService {
         tool_name: &str,
         args: &serde_json::Value,
         target: OverlayDeleteTarget,
+        project_root: std::path::PathBuf,
+        project_weak: std::sync::Weak<tools::active_project::ActiveProject>,
     ) -> Result<PreparedAdapterToolCall, rmcp::ErrorData> {
-        let (execution_router, project_root) =
-            self.router.pin_active_project_scope().ok_or_else(|| {
-                rmcp::ErrorData::invalid_params(
-                    "overlay delete confirmation requires an active project",
-                    None,
-                )
-            })?;
         let project_display = project_root.to_string_lossy().into_owned();
         let target_display = target.description();
         let requested_schema = rmcp_model::ElicitationSchema::builder()
@@ -423,7 +503,7 @@ impl AtlasMcpService {
             PendingOverlayDeleteConfirmation {
                 tool_name: tool_name.to_string(),
                 args: args.clone(),
-                execution_router: Arc::new(execution_router),
+                project_weak,
                 project_root,
                 target,
                 created_at: std::time::Instant::now(),
@@ -438,7 +518,7 @@ impl AtlasMcpService {
                     rmcp_model::InputRequiredResult::new(Some(input_requests), Some(request_state)),
                 )),
             },
-            execution_router: None,
+            overlay_delete_verification: None,
         })
     }
 
@@ -547,13 +627,18 @@ impl AtlasMcpService {
                         )
                     })?;
                 if confirmed {
+                    // Defer lease redemption until AFTER acquiring `blocking_gate`
+                    // inside `spawn_blocking` (strict permit -> spawn_blocking -> lease).
                     Ok(PreparedAdapterToolCall {
                         call: PreparedToolCall {
                             args: pending.args,
                             allow_candidate_mrtr: false,
                             immediate_response: None,
                         },
-                        execution_router: Some(pending.execution_router),
+                        overlay_delete_verification: Some((
+                            pending.project_root,
+                            pending.project_weak,
+                        )),
                     })
                 } else {
                     Ok(PreparedAdapterToolCall {
@@ -564,7 +649,7 @@ impl AtlasMcpService {
                                 &pending,
                             )),
                         },
-                        execution_router: None,
+                        overlay_delete_verification: None,
                     })
                 }
             }
@@ -574,7 +659,7 @@ impl AtlasMcpService {
                     allow_candidate_mrtr: false,
                     immediate_response: Some(Self::overlay_delete_declined_response(&pending)),
                 },
-                execution_router: None,
+                overlay_delete_verification: None,
             }),
             _ => Err(rmcp::ErrorData::invalid_params(
                 "unknown overlay delete confirmation action",
@@ -610,9 +695,15 @@ impl AtlasMcpService {
         if input_responses.is_none()
             && form_mrtr_supported
             && let Some(target) = target
-            && self.router.project.is_active()
+            && let Some((project_root, project_weak)) = self.router.pin_overlay_delete_target(&args)
         {
-            return self.overlay_delete_confirmation_response(tool_name, &args, target);
+            return self.overlay_delete_confirmation_response(
+                tool_name,
+                &args,
+                target,
+                project_root,
+                project_weak,
+            );
         }
 
         if input_responses.is_some()
@@ -633,7 +724,7 @@ impl AtlasMcpService {
                 None,
                 form_mrtr_supported,
             )?,
-            execution_router: None,
+            overlay_delete_verification: None,
         })
     }
 
@@ -1136,7 +1227,9 @@ impl AtlasMcpService {
         } = prepared;
         let poll_interval_ms = Self::bounded_query_task_poll_ms(retry.retry_after_ms);
         let run = QueryTaskRun {
-            replay_router: Arc::new(replay.router),
+            registry: replay.registry,
+            project_root: replay.project_root,
+            project_weak: replay.project_weak,
             blocking_gate,
             retry,
             tool_name: replay.tool_name,
@@ -1171,7 +1264,9 @@ impl AtlasMcpService {
         ttl: std::time::Duration,
     ) -> Result<rmcp_model::CallToolResult, rmcp::task_manager::TaskExit> {
         let QueryTaskRun {
-            replay_router,
+            registry,
+            project_root,
+            project_weak,
             blocking_gate,
             mut retry,
             tool_name,
@@ -1194,9 +1289,11 @@ impl AtlasMcpService {
                 _ = tokio::time::sleep(delay) => {}
             }
 
-            let result = Self::run_query_task_tool_call(
+            let (result, _) = Self::run_query_task_tool_call(
                 &task_context,
-                Arc::clone(&replay_router),
+                registry.clone(),
+                project_root.clone(),
+                project_weak.clone(),
                 Arc::clone(&blocking_gate),
                 deadline,
                 "resume_query",
@@ -1249,9 +1346,11 @@ impl AtlasMcpService {
                     ExploreCandidateDecision::Accept(selected_args) => {
                         task_context
                             .set_status_message("Atlas is completing the selected Focus analysis");
-                        let selected_result = Self::run_query_task_tool_call(
+                        let (selected_result, snapshot_bound) = Self::run_query_task_tool_call(
                             &task_context,
-                            Arc::clone(&replay_router),
+                            registry.clone(),
+                            project_root.clone(),
+                            project_weak.clone(),
                             Arc::clone(&blocking_gate),
                             deadline,
                             EXPLORE_TOOL_NAME,
@@ -1259,10 +1358,7 @@ impl AtlasMcpService {
                         )
                         .await?;
                         if let Some(next_retry) = Self::retryable_query(&selected_result) {
-                            let Some(next_replay) = replay_router
-                                .pin_query_replay(&next_retry.query_id)
-                                .filter(|replay| replay.tool_name == EXPLORE_TOOL_NAME)
-                            else {
+                            if !snapshot_bound {
                                 return Err(rmcp::task_manager::TaskExit::Error(
                                     rmcp::ErrorData::internal_error(
                                         "Atlas selected explore retry could not bind its snapshot",
@@ -1271,9 +1367,8 @@ impl AtlasMcpService {
                                         })),
                                     ),
                                 ));
-                            };
+                            }
                             retry = next_retry;
-                            drop(next_replay);
                             continue;
                         }
                         return Ok(Self::to_rmcp_result(selected_result));
@@ -1285,14 +1380,17 @@ impl AtlasMcpService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_query_task_tool_call(
         task_context: &rmcp::task_manager::TaskContext,
-        router: Arc<ToolRouter>,
+        registry: Option<tools::project_slot::ProjectRegistry>,
+        project_root: std::path::PathBuf,
+        project_weak: std::sync::Weak<tools::active_project::ActiveProject>,
         blocking_gate: Arc<tokio::sync::Semaphore>,
         deadline: tokio::time::Instant,
         tool_name: &'static str,
         args: serde_json::Value,
-    ) -> Result<protocol::CallToolResult, rmcp::task_manager::TaskExit> {
+    ) -> Result<(protocol::CallToolResult, bool), rmcp::task_manager::TaskExit> {
         let permit = tokio::select! {
             _ = task_context.cancelled() => {
                 return Err(rmcp::task_manager::TaskExit::Cancelled);
@@ -1312,7 +1410,15 @@ impl AtlasMcpService {
 
         let worker = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            router.call_tool(&tools::ToolCallContext::empty(), tool_name, &args)
+            ToolRouter::call_tool_for_weak_replay(
+                registry.as_ref(),
+                &project_root,
+                &project_weak,
+                &tools::ToolCallContext::empty(),
+                tool_name,
+                &args,
+                |res| Self::retryable_query(res).map(|retry| retry.query_id),
+            )
         });
         Self::await_query_task_worker(task_context, deadline, worker).await
     }
@@ -1321,11 +1427,11 @@ impl AtlasMcpService {
     /// call has already started. `abort()` prevents queued blocking work but
     /// cannot forcibly stop a running `spawn_blocking`; such work remains
     /// detached and keeps its permit until the core call returns.
-    async fn await_query_task_worker(
+    async fn await_query_task_worker<T>(
         task_context: &rmcp::task_manager::TaskContext,
         deadline: tokio::time::Instant,
-        mut worker: tokio::task::JoinHandle<protocol::CallToolResult>,
-    ) -> Result<protocol::CallToolResult, rmcp::task_manager::TaskExit> {
+        mut worker: tokio::task::JoinHandle<T>,
+    ) -> Result<T, rmcp::task_manager::TaskExit> {
         let result = tokio::select! {
             _ = task_context.cancelled() => {
                 worker.abort();
@@ -1430,6 +1536,7 @@ impl ServerHandler for AtlasMcpService {
         );
         let default_router = Arc::clone(&self.router);
         let blocking_gate = Arc::clone(&self.blocking_gate);
+        let control_gate = Arc::clone(&self.control_gate);
         let task_manager = self.task_manager.clone();
 
         async move {
@@ -1440,9 +1547,8 @@ impl ServerHandler for AtlasMcpService {
                         allow_candidate_mrtr,
                         immediate_response,
                     },
-                execution_router,
+                overlay_delete_verification,
             } = prepared?;
-            let router = execution_router.unwrap_or(default_router);
             if let Some(response) = immediate_response {
                 let duration_ms = start.elapsed().as_millis() as u64;
                 let span = tracing::info_span!(
@@ -1494,35 +1600,88 @@ impl ServerHandler for AtlasMcpService {
                 form_mrtr_supported,
             );
             let allow_candidate_input = tool_name == EXPLORE_TOOL_NAME && form_mrtr_supported;
-            let execution_router = if prepare_query_task && tool_name != PROJECT_TOOL_NAME {
-                Arc::new(router.pin_project_scope())
+
+            // Strict unidirectional acquisition order:
+            //   semaphore permit -> spawn_blocking -> ProjectLease.
+            // Control-plane `project(open|close|list|refresh)` uses dedicated
+            // bounded `control_gate` so slow business queries filling
+            // `blocking_gate` can never starve or deadlock `close`/`refresh`.
+            let is_control_plane = tool_name == PROJECT_TOOL_NAME
+                && matches!(
+                    args.get("action").and_then(serde_json::Value::as_str),
+                    Some("open" | "close" | "list" | "refresh")
+                );
+            let gate = if is_control_plane {
+                Arc::clone(&control_gate)
             } else {
-                Arc::clone(&router)
-            };
-            let blocking_permit =
                 Arc::clone(&blocking_gate)
-                    .acquire_owned()
-                    .await
-                    .map_err(|error| {
-                        rmcp::ErrorData::internal_error(
-                            "Atlas tool gate closed",
-                            Some(serde_json::json!({ "detail": error.to_string() })),
-                        )
-                    })?;
+            };
+            let gate_permit = gate.acquire_owned().await.map_err(|error| {
+                rmcp::ErrorData::internal_error(
+                    "Atlas tool gate closed",
+                    Some(serde_json::json!({ "detail": error.to_string() })),
+                )
+            })?;
+
+            let worker_router = Arc::clone(&default_router);
             let (tool_result, prepared_query_task) = tokio::task::spawn_blocking(move || {
-                let _blocking_permit = blocking_permit;
-                let result = execution_router.call_tool(&blocking_ctx, &blocking_tool_name, &args);
-                let prepared = prepare_query_task
-                    .then(|| {
-                        Self::prepare_query_task(
-                            execution_router.as_ref(),
-                            &blocking_tool_name,
-                            allow_candidate_input,
-                            &result,
-                        )
-                    })
-                    .flatten();
-                (result, prepared)
+                let _gate_permit = gate_permit;
+                if let Some((root, weak)) = overlay_delete_verification {
+                    let pinned = match worker_router.redeem_overlay_delete_target(&root, &weak) {
+                        Ok(pinned) => pinned,
+                        Err(slot_err @ tools::project_slot::SlotError::Busy { .. }) => {
+                            return Ok((
+                                protocol::CallToolResult {
+                                    content: vec![protocol::ContentBlock::text(
+                                        slot_err.to_json_string(),
+                                    )],
+                                    is_error: Some(true),
+                                },
+                                None,
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(rmcp::ErrorData::invalid_params(
+                                "overlay delete confirmation target project is no longer open",
+                                None,
+                            ));
+                        }
+                    };
+                    let result = pinned.call_tool(&blocking_ctx, &blocking_tool_name, &args);
+                    return Ok((result, None));
+                }
+
+                if prepare_query_task && blocking_tool_name != PROJECT_TOOL_NAME {
+                    match worker_router.pin_project_scope_for_tool(&blocking_tool_name, &args) {
+                        Ok(scoped) => {
+                            let result =
+                                scoped.call_tool(&blocking_ctx, &blocking_tool_name, &args);
+                            let prepared = Self::prepare_query_task(
+                                &scoped,
+                                &blocking_tool_name,
+                                allow_candidate_input,
+                                &result,
+                            );
+                            // `scoped` (and its `ProjectLease`) drops right here before
+                            // leaving `spawn_blocking`; `prepared` retains only a Weak ref.
+                            return Ok((result, prepared));
+                        }
+                        Err(slot_err) => {
+                            return Ok((
+                                protocol::CallToolResult {
+                                    content: vec![protocol::ContentBlock::text(
+                                        slot_err.to_json_string(),
+                                    )],
+                                    is_error: Some(true),
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
+
+                let result = worker_router.call_tool(&blocking_ctx, &blocking_tool_name, &args);
+                Ok((result, None))
             })
             .await
             .map_err(|error| {
@@ -1530,7 +1689,7 @@ impl ServerHandler for AtlasMcpService {
                     "Atlas tool worker failed",
                     Some(serde_json::json!({ "detail": error.to_string() })),
                 )
-            })?;
+            })??;
             let tool_error = tool_result.is_error.unwrap_or(false);
             let task_response = prepared_query_task.map(|prepared| {
                 Self::spawn_prepared_query_task(&task_manager, Arc::clone(&blocking_gate), prepared)
@@ -1711,7 +1870,7 @@ mod tests {
         let prepared = service
             .prepare_adapter_tool_call(tool_name, args, None, None, true)
             .expect("modern overlay delete should request confirmation");
-        assert!(prepared.execution_router.is_none());
+        assert!(prepared.overlay_delete_verification.is_none());
         let Some(rmcp::model::CallToolResponse::InputRequired(result)) =
             prepared.call.immediate_response
         else {
@@ -2096,7 +2255,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_query_replay_keeps_the_original_project_after_switch() {
+    fn pinned_query_replay_keeps_the_original_project_after_switch_and_does_not_block_close() {
         let first_root = tempfile::tempdir().expect("first project root");
         let router = task_test_router(first_root.path());
         store_search_snapshot(&router, "q_pinned");
@@ -2114,18 +2273,55 @@ mod tests {
         .expect("second active project");
         router.project.replace(second);
 
-        assert!(router.pin_query_replay("q_pinned").is_none());
         assert_eq!(pinned.tool_name, "search");
         assert_eq!(pinned.tool_args["query"], "task_probe_no_match");
-        let result = pinned.router.call_tool(
+        // Switching default project keeps first_root open in registry; replay
+        // acquires a transient lease on first_root and succeeds.
+        let (result, _) = super::tools::ToolRouter::call_tool_for_weak_replay(
+            pinned.registry.as_ref(),
+            &pinned.project_root,
+            &pinned.project_weak,
             &super::tools::ToolCallContext::empty(),
             "resume_query",
             &serde_json::json!({"query_id": "q_pinned"}),
+            |_| None,
         );
         let text = match result.content.first().expect("resume result") {
             super::protocol::ContentBlock::Text { text } => text,
         };
         assert!(!text.contains("query not found or expired"), "{text}");
+
+        // Explicitly closing first_root MUST succeed immediately because
+        // PinnedQueryReplay holds only a Weak reference (no ProjectLease).
+        let close_res = router.call_tool(
+            &super::tools::ToolCallContext::empty(),
+            "project",
+            &serde_json::json!({
+                "action": "close",
+                "project_path": first_root.path().to_string_lossy(),
+                "drain_timeout_ms": 200
+            }),
+        );
+        assert_eq!(close_res.is_error, Some(false));
+        assert!(
+            pinned.project_weak.upgrade().is_none(),
+            "first project must drop cleanly without being pinned by PinnedQueryReplay"
+        );
+        // Subsequent poll fails cleanly with project_not_open.
+        let (after_close, _) = super::tools::ToolRouter::call_tool_for_weak_replay(
+            pinned.registry.as_ref(),
+            &pinned.project_root,
+            &pinned.project_weak,
+            &super::tools::ToolCallContext::empty(),
+            "resume_query",
+            &serde_json::json!({"query_id": "q_pinned"}),
+            |_| None,
+        );
+        assert_eq!(after_close.is_error, Some(true));
+        let err_text = match after_close.content.first().unwrap() {
+            super::protocol::ContentBlock::Text { text } => text,
+        };
+        assert!(err_text.contains("project_not_open"), "{err_text}");
     }
 
     #[test]
@@ -2166,7 +2362,6 @@ mod tests {
         assert_eq!(body["candidates"].as_array().map(Vec::len), Some(2));
 
         store_explore_snapshot(&scoped, "q_scoped_initial");
-        assert!(router.pin_query_replay("q_scoped_initial").is_none());
         let prepared = super::AtlasMcpService::prepare_query_task(
             &scoped,
             super::EXPLORE_TOOL_NAME,
@@ -2175,6 +2370,10 @@ mod tests {
         )
         .expect("task preparation should bind the same scoped project");
         assert_eq!(prepared.replay.tool_name, super::EXPLORE_TOOL_NAME);
+        assert_eq!(
+            prepared.replay.project_root,
+            first_root.path().canonicalize().unwrap()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2627,7 +2826,9 @@ mod tests {
                 Box::pin(super::AtlasMcpService::run_query_task_with_ttl(
                     context,
                     super::QueryTaskRun {
-                        replay_router: std::sync::Arc::new(pinned.router),
+                        registry: pinned.registry,
+                        project_root: pinned.project_root,
+                        project_weak: pinned.project_weak,
                         blocking_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
                         retry: super::RetryableQuery {
                             query_id: "q_explore_deadline".into(),
@@ -2819,12 +3020,9 @@ mod tests {
         let root = tempfile::tempdir().expect("task deadline project root");
         let router = std::sync::Arc::new(task_test_router(root.path()));
         store_search_snapshot(&router, "q_task_deadline");
-        let replay = std::sync::Arc::new(
-            router
-                .pin_query_replay("q_task_deadline")
-                .expect("deadline snapshot should bind")
-                .router,
-        );
+        let pinned = router
+            .pin_query_replay("q_task_deadline")
+            .expect("deadline snapshot should bind");
         let manager = rmcp::task_manager::TaskManager::new();
         let task = manager.spawn(
             rmcp::task_manager::TaskOptions::new().with_ttl_ms(1_000),
@@ -2832,7 +3030,9 @@ mod tests {
                 Box::pin(super::AtlasMcpService::run_query_task_with_ttl(
                     context,
                     super::QueryTaskRun {
-                        replay_router: replay,
+                        registry: pinned.registry,
+                        project_root: pinned.project_root,
+                        project_weak: pinned.project_weak,
                         blocking_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
                         retry: super::RetryableQuery {
                             query_id: "q_task_deadline".into(),
@@ -3327,7 +3527,7 @@ mod tests {
             )
             .expect("legacy call keeps direct semantics");
         assert!(legacy.call.immediate_response.is_none());
-        assert!(legacy.execution_router.is_none());
+        assert!(legacy.overlay_delete_verification.is_none());
 
         for invalid in [
             serde_json::json!({"action": "list"}),
@@ -3417,9 +3617,13 @@ mod tests {
             .expect("accepted confirmation prepares the pinned delete");
         assert!(prepared.call.immediate_response.is_none());
         assert_eq!(prepared.call.args, delete_args);
-        let pinned = prepared
-            .execution_router
-            .expect("accepted confirmation carries a pinned router");
+        let (verified_root, verified_weak) = prepared
+            .overlay_delete_verification
+            .expect("accepted confirmation carries a deferred project verification handle");
+        let pinned = service
+            .router
+            .redeem_overlay_delete_target(&verified_root, &verified_weak)
+            .expect("deferred verification redeems against the original project");
         let (deleted, delete_error) =
             call_tool_json(&pinned, super::DOMAIN_RULES_TOOL_NAME, &prepared.call.args);
         assert!(!delete_error, "{deleted:?}");
@@ -3487,7 +3691,7 @@ mod tests {
                     true,
                 )
                 .expect("declined confirmation completes safely");
-            assert!(prepared.execution_router.is_none());
+            assert!(prepared.overlay_delete_verification.is_none());
             let body = complete_response_body(
                 prepared
                     .call
@@ -3836,9 +4040,13 @@ mod tests {
                 true,
             )
             .expect("accepted FP confirmation prepares core delete");
-        let router = prepared
-            .execution_router
-            .expect("FP delete is pinned to the original project");
+        let (verified_root, verified_weak) = prepared
+            .overlay_delete_verification
+            .expect("FP delete carries a deferred project verification handle");
+        let router = service
+            .router
+            .redeem_overlay_delete_target(&verified_root, &verified_weak)
+            .expect("FP delete redeems against the original project");
         let (deleted, delete_error) =
             call_tool_json(&router, super::FP_DISPATCHES_TOOL_NAME, &prepared.call.args);
         assert!(!delete_error, "{deleted:?}");
@@ -4644,5 +4852,122 @@ mod tests {
         let result = super::AtlasMcpService::list_tools_result(Vec::new(), Some(&newer));
         assert_eq!(result.ttl_ms, Some(super::TOOL_CATALOG_TTL_MS));
         assert_eq!(result.cache_scope, Some(rmcp::model::CacheScope::Public));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_gate_full_does_not_deadlock_project_close() {
+        let dir_a = tempfile::tempdir().expect("dir_a");
+        let dir_b = tempfile::tempdir().expect("dir_b");
+        std::fs::create_dir_all(dir_a.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir_b.path().join("src")).unwrap();
+        std::fs::write(dir_a.path().join("src/a.rs"), "pub fn alpha_fn() {}\n").unwrap();
+        std::fs::write(dir_b.path().join("src/b.rs"), "pub fn beta_fn() {}\n").unwrap();
+        let path_a = dir_a.path().canonicalize().unwrap();
+        let path_b = dir_b.path().canonicalize().unwrap();
+
+        let service = super::AtlasMcpService::new_unopened_with_config(super::McpServerConfig {
+            max_open_projects: 2,
+            max_concurrent_calls: 1,
+            ..Default::default()
+        });
+        let blocking_gate = std::sync::Arc::clone(&service.blocking_gate);
+
+        let (server_transport, client_transport) = tokio::io::duplex(32_768);
+        let server = tokio::spawn(async move {
+            service.serve(server_transport).await?.waiting().await?;
+            anyhow::Ok(())
+        });
+        let client = TaskInputClient
+            .serve(client_transport)
+            .await
+            .expect("wire client connects");
+
+        // Open both A and B.
+        for (p, act) in [(&path_a, true), (&path_b, false)] {
+            let args = serde_json::json!({
+                "action": "open",
+                "project_path": p.to_string_lossy(),
+                "activate": act,
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let resp = client
+                .peer()
+                .call_tool_once(
+                    rmcp::model::CallToolRequestParams::new("project").with_arguments(args),
+                )
+                .await
+                .expect("open succeeds");
+            let body = complete_response_body(resp);
+            assert_eq!(body["ok"], true, "{body:?}");
+        }
+
+        // Saturate the single blocking_gate permit (simulating a slow query on A).
+        let held_permit = blocking_gate
+            .acquire_owned()
+            .await
+            .expect("acquire sole blocking_gate permit");
+
+        // Send a queued search on B while blocking_gate is full. Because
+        // AtlasMcpService acquires permit -> spawn_blocking -> ProjectLease,
+        // this queued call MUST NOT hold a ProjectLease on B yet.
+        let peer_for_search = client.peer().clone();
+        let path_b_str = path_b.to_string_lossy().to_string();
+        let queued_search = tokio::spawn(async move {
+            let args = serde_json::json!({
+                "query": "beta_fn",
+                "scope": "src",
+                "project_path": path_b_str,
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            peer_for_search
+                .call_tool_once(
+                    rmcp::model::CallToolRequestParams::new("search").with_arguments(args),
+                )
+                .await
+        });
+
+        // Give the queued search time to reach `blocking_gate.acquire_owned().await`.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        // Close B over the wire: must run via dedicated `control_gate` and finish
+        // promptly WITHOUT deadlocking behind `blocking_gate` or the queued search.
+        let close_args = serde_json::json!({
+            "action": "close",
+            "project_path": path_b.to_string_lossy(),
+            "drain_timeout_ms": 1_000,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let close_resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.peer().call_tool_once(
+                rmcp::model::CallToolRequestParams::new("project").with_arguments(close_args),
+            ),
+        )
+        .await
+        .expect("close(B) must not deadlock when blocking_gate is saturated")
+        .expect("close(B) RPC succeeds");
+        let close_body = complete_response_body(close_resp);
+        assert_eq!(close_body["ok"], true, "{close_body:?}");
+
+        // Now release blocking_gate: queued search wakes up, tries to acquire lease
+        // for B inside spawn_blocking, and cleanly gets `project_not_open`.
+        drop(held_permit);
+        let search_resp = tokio::time::timeout(std::time::Duration::from_secs(2), queued_search)
+            .await
+            .expect("queued search finishes after permit release")
+            .expect("search task joined")
+            .expect("search RPC returned");
+        let search_body = complete_response_body(search_resp);
+        assert_eq!(search_body["code"], "project_not_open", "{search_body:?}");
+        assert_eq!(search_body["retryable"], false);
+
+        client.cancel().await.expect("client cancels cleanly");
+        server.await.expect("server joins").expect("server clean");
     }
 }

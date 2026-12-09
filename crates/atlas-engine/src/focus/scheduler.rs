@@ -18,7 +18,7 @@
 //! foreground (MCP sync) and background (focus pre-warming) jobs.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -81,6 +81,25 @@ impl FocusJob {
     }
 }
 
+fn sub_saturating(counter: &AtomicUsize, delta: usize) {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur > 0 {
+        let next = cur.saturating_sub(delta);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+struct ActiveJobGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveJobGuard<'_> {
+    fn drop(&mut self) {
+        sub_saturating(self.0, 1);
+    }
+}
+
 /// Scheduler for background focus closure building.
 pub struct FocusScheduler {
     #[allow(dead_code)] // reserved for future scheduler-initiated closure work
@@ -97,6 +116,9 @@ pub struct FocusScheduler {
     /// Optional shared tracker for job completion notification.
     /// When set, every dequeued job reaches a terminal tracker state.
     job_tracker: Option<Arc<JobTracker>>,
+    /// Lock-free count of queued + currently executing background jobs,
+    /// readable by MCP ProjectRegistry without touching SQLite or scheduler locks.
+    active_background_jobs: Arc<AtomicUsize>,
 }
 
 impl FocusScheduler {
@@ -115,7 +137,29 @@ impl FocusScheduler {
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             wakeup: Arc::new(Condvar::new()),
             job_tracker: None,
+            active_background_jobs: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Lock-free handle to the queued + in-flight background job count.
+    pub fn active_background_jobs_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.active_background_jobs)
+    }
+
+    /// Drop queued background jobs and cached engine after stopping the worker
+    /// thread so delta refresh starts from a clean state.
+    pub fn reset_after_stop(&mut self) {
+        let mut drained = 0usize;
+        for q in &mut self.queues {
+            drained += q.len();
+            q.clear();
+        }
+        if drained > 0 {
+            sub_saturating(&self.active_background_jobs, drained);
+        }
+        self.engine = None;
+        self.running.store(false, Ordering::SeqCst);
+        self.shutdown_flag.store(false, Ordering::Release);
     }
 
     /// Set the closure engine (after construction, once lazy services are ready).
@@ -158,6 +202,7 @@ impl FocusScheduler {
         let id = job.id.clone();
         let idx = priority as usize;
         self.queues[idx].push_back(job);
+        self.active_background_jobs.fetch_add(1, Ordering::AcqRel);
         self.wakeup.notify_one();
         id
     }
@@ -223,6 +268,7 @@ impl FocusScheduler {
                                 Arc::clone(&s.coordinator),
                                 Arc::clone(&s.shutdown_flag),
                                 s.job_tracker.clone(),
+                                Arc::clone(&s.active_background_jobs),
                             ))
                         } else {
                             s.engine = Some(engine);
@@ -239,7 +285,8 @@ impl FocusScheduler {
                 }
             };
 
-            if let Some((engine, job, coordinator, shutdown_flag, tracker)) = work {
+            if let Some((engine, job, coordinator, shutdown_flag, tracker, active_jobs)) = work {
+                let _active_guard = ActiveJobGuard(&active_jobs);
                 let result = Self::process_detached_job(
                     &engine,
                     job,
@@ -273,6 +320,7 @@ impl FocusScheduler {
         let _guard = self.coordinator.acquire(FocusPriority::Sync);
         let mut processed = 0;
         while let Some(mut job) = self.queues[0].pop_front() {
+            let _active_guard = ActiveJobGuard(&self.active_background_jobs);
             let (closure_id, closure) =
                 Self::build_tracked_closure(engine, &mut job, self.job_tracker.as_deref())?;
             processed += 1;
@@ -282,6 +330,7 @@ impl FocusScheduler {
                 &job.window.seed,
                 job.window.max_iterations as usize,
                 &closure.files,
+                Some(&self.shutdown_flag),
             ) {
                 if let Some(ref tracker) = self.job_tracker {
                     tracker.mark_failed(&job.id, format!("{error:#}"));
@@ -316,6 +365,7 @@ impl FocusScheduler {
         {
             let _guard = self.coordinator.acquire(FocusPriority::Sync);
             while let Some(mut job) = self.queues[0].pop_front() {
+                let _active_guard = ActiveJobGuard(&self.active_background_jobs);
                 let (closure_id, closure) =
                     Self::build_tracked_closure(engine, &mut job, self.job_tracker.as_deref())?;
                 processed += 1;
@@ -325,6 +375,7 @@ impl FocusScheduler {
                     &job.window.seed,
                     job.window.max_iterations as usize,
                     &closure.files,
+                    Some(&self.shutdown_flag),
                 ) {
                     if let Some(ref tracker) = self.job_tracker {
                         tracker.mark_failed(&job.id, format!("{error:#}"));
@@ -348,6 +399,7 @@ impl FocusScheduler {
         {
             let _guard = self.coordinator.acquire(FocusPriority::UserFocus);
             while let Some(mut job) = self.queues[1].pop_front() {
+                let _active_guard = ActiveJobGuard(&self.active_background_jobs);
                 Self::build_tracked_closure(engine, &mut job, self.job_tracker.as_deref())?;
                 processed += 1;
                 if let Some(ref tracker) = self.job_tracker {
@@ -368,6 +420,7 @@ impl FocusScheduler {
         {
             let _guard = self.coordinator.acquire(FocusPriority::Recent);
             while let Some(mut job) = self.queues[2].pop_front() {
+                let _active_guard = ActiveJobGuard(&self.active_background_jobs);
                 Self::build_tracked_closure(engine, &mut job, self.job_tracker.as_deref())?;
                 processed += 1;
                 if let Some(ref tracker) = self.job_tracker {
@@ -385,6 +438,7 @@ impl FocusScheduler {
         {
             let _guard = self.coordinator.acquire(FocusPriority::Speculative);
             while let Some(mut job) = self.queues[3].pop_front() {
+                let _active_guard = ActiveJobGuard(&self.active_background_jobs);
                 Self::build_tracked_closure(engine, &mut job, self.job_tracker.as_deref())?;
                 processed += 1;
                 if let Some(ref tracker) = self.job_tracker {
@@ -447,12 +501,21 @@ impl FocusScheduler {
         }
         let mut completed_dataflow = false;
         if job.priority == FocusPriority::Sync {
+            if shutdown_flag.load(Ordering::Acquire) {
+                if let Some(tracker) = job_tracker {
+                    tracker.record_elapsed(start.elapsed().as_millis() as u64);
+                    tracker.mark_failed(&job.id, "shutdown requested before dataflow build");
+                }
+                coordinator.reset_cancellation();
+                anyhow::bail!("Focus scheduler shutting down");
+            }
             if let Err(error) = Self::build_dataflow_for_sync(
                 engine,
                 &closure_id,
                 &job.window.seed,
                 job.window.max_iterations as usize,
                 &closure.files,
+                Some(shutdown_flag),
             ) {
                 if let Some(tracker) = job_tracker {
                     tracker.record_elapsed(start.elapsed().as_millis() as u64);
@@ -533,11 +596,22 @@ impl FocusScheduler {
         seed: &super::types::FocusSeed,
         max_depth: usize,
         files: &std::collections::HashSet<FileId>,
+        shutdown_flag: Option<&AtomicBool>,
     ) -> anyhow::Result<()> {
+        if shutdown_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            anyhow::bail!("Focus dataflow cancelled due to shutdown");
+        }
         // Dataflow extraction can take tens of seconds on large C files.
         // Keep it out of background focus/prewarm queues; tools that need
         // dataflow request it explicitly through their own lazy path.
-        engine.build_dataflow_for_closure(closure_id, seed, max_depth, files)?;
+        engine.build_dataflow_for_closure_with_timeout_and_cancel(
+            closure_id,
+            seed,
+            max_depth,
+            files,
+            Duration::from_secs(60),
+            shutdown_flag,
+        )?;
         Ok(())
     }
 

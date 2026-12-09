@@ -43,6 +43,7 @@ mod closure_generations;
 mod cpp_types;
 pub use cpp_types::{CppCallRegions, CppTypeLookupReadWork, CppTypeLookupSelection};
 mod dataflow;
+pub mod delta_refresh;
 pub(crate) mod domain_rules;
 mod edges;
 pub(crate) mod extraction_jobs;
@@ -56,7 +57,7 @@ pub mod symbol_edge_candidates;
 #[allow(unused_imports)]
 pub use lifecycle::{
     ExclusiveLockHeld, KEY_GRAPH_GENERATION, KEY_RESOLUTION_CONFIG_HASH, KEY_RESOLUTION_GENERATION,
-    PipelineGrade,
+    PipelineGrade, StoreOpenOptions,
 };
 mod scopes;
 mod stats;
@@ -143,12 +144,18 @@ impl Deref for ReadConnGuard<'_> {
 pub(crate) struct LazyReadPool {
     db_path: PathBuf,
     cache_kib: usize,
+    mmap_size_bytes: u64,
     slots: Vec<Mutex<Option<Connection>>>,
     open_count: AtomicUsize,
 }
 
 impl LazyReadPool {
-    pub(crate) fn new(db_path: PathBuf, pool_size: usize, cache_kib: usize) -> Self {
+    pub(crate) fn new(
+        db_path: PathBuf,
+        pool_size: usize,
+        cache_kib: usize,
+        mmap_size_bytes: u64,
+    ) -> Self {
         let mut slots = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
             slots.push(Mutex::new(None));
@@ -156,6 +163,7 @@ impl LazyReadPool {
         Self {
             db_path,
             cache_kib,
+            mmap_size_bytes,
             slots,
             open_count: AtomicUsize::new(0),
         }
@@ -165,6 +173,21 @@ impl LazyReadPool {
         self.open_count.load(Ordering::Acquire)
     }
 
+    /// Close all currently idle read connections so SQLite releases their
+    /// page caches and mmap handles. Active connections are untouched.
+    pub(crate) fn close_idle_connections(&self) -> usize {
+        let mut closed = 0;
+        for slot in &self.slots {
+            if let Ok(mut guard) = slot.try_lock()
+                && guard.take().is_some()
+            {
+                self.open_count.fetch_sub(1, Ordering::AcqRel);
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     fn open_read_conn(&self) -> anyhow::Result<Connection> {
         let rc = Connection::open(&self.db_path)?;
         rc.execute_batch(&format!(
@@ -172,8 +195,8 @@ impl LazyReadPool {
              PRAGMA busy_timeout = 10000;
              PRAGMA cache_size = -{};
              PRAGMA temp_store = MEMORY;
-             PRAGMA mmap_size = 268435456;",
-            self.cache_kib
+             PRAGMA mmap_size = {};",
+            self.cache_kib, self.mmap_size_bytes
         ))?;
         Ok(rc)
     }
@@ -184,17 +207,13 @@ impl LazyReadPool {
             return None;
         }
 
+        let home = read_slot_hint() % n;
+
         // 1. Fast path: reuse an already-open idle slot (thread-affine first).
-        let opened = self.open_count.load(Ordering::Acquire);
-        if opened > 0 {
-            let home = read_slot_hint() % opened;
-            if let Ok(guard) = self.slots[home].try_lock()
-                && guard.is_some()
-            {
-                return Some(ReadConnGuard::Pooled(guard));
-            }
-            for offset in 1..opened {
-                if let Ok(guard) = self.slots[(home + offset) % opened].try_lock()
+        if self.open_count.load(Ordering::Acquire) > 0 {
+            for offset in 0..n {
+                let idx = (home + offset) % n;
+                if let Ok(guard) = self.slots[idx].try_lock()
                     && guard.is_some()
                 {
                     return Some(ReadConnGuard::Pooled(guard));
@@ -202,15 +221,16 @@ impl LazyReadPool {
             }
         }
 
-        // 2. Contention / first read: lazily open the next uninitialized slot.
-        if opened < n {
-            for idx in opened..n {
+        // 2. Contention / first read: lazily open any uninitialized slot.
+        if self.open_count.load(Ordering::Acquire) < n {
+            for offset in 0..n {
+                let idx = (home + offset) % n;
                 if let Ok(mut guard) = self.slots[idx].try_lock() {
                     if guard.is_none() {
                         match self.open_read_conn() {
                             Ok(conn) => {
                                 *guard = Some(conn);
-                                self.open_count.fetch_add(1, Ordering::Release);
+                                self.open_count.fetch_add(1, Ordering::AcqRel);
                                 return Some(ReadConnGuard::Pooled(guard));
                             }
                             Err(err) => {
@@ -228,13 +248,12 @@ impl LazyReadPool {
         }
 
         // 3. All slots busy: block on thread-affine slot and ensure initialized.
-        let slot = read_slot_hint() % n;
-        let mut guard = self.slots[slot].lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.slots[home].lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             match self.open_read_conn() {
                 Ok(conn) => {
                     *guard = Some(conn);
-                    self.open_count.fetch_add(1, Ordering::Release);
+                    self.open_count.fetch_add(1, Ordering::AcqRel);
                 }
                 Err(err) => {
                     tracing::warn!(?err, "LazyReadPool failed to open fallback read connection");
@@ -276,12 +295,17 @@ pub struct StoreReader {
     pub(crate) inventory_generation: AtomicU64,
     /// Generation-validated in-memory `TokenBloom` scan snapshot.
     pub(crate) inventory_scan_cache: RwLock<Option<Arc<InventoryScanCache>>>,
+    /// Lock-free mirror of `inventory_scan_cache.is_some()` so callers such as
+    /// MCP's `ProjectRegistry` can probe warmth without acquiring any lock.
+    pub(crate) inventory_scan_cache_present: std::sync::atomic::AtomicBool,
 }
 
 impl StoreReader {
     /// Bump the `file_inventory` generation and clear any stale scan snapshot.
     pub(crate) fn invalidate_inventory_scan_cache(&self) {
         self.inventory_generation.fetch_add(1, Ordering::Release);
+        self.inventory_scan_cache_present
+            .store(false, Ordering::Release);
         if let Ok(mut guard) = self.inventory_scan_cache.write() {
             *guard = None;
         }
@@ -293,6 +317,33 @@ impl StoreReader {
         self.read_pool
             .as_ref()
             .map_or(0, LazyReadPool::open_connection_count)
+    }
+
+    /// Release evictable in-memory caches held by this store:
+    /// - drops the cached `InventoryScanCache` snapshot;
+    /// - closes all idle pooled read connections;
+    /// - runs `PRAGMA shrink_memory` on the write connection if not busy.
+    ///
+    /// Safe to call concurrently with active queries; does not invalidate
+    /// durable database state.
+    pub fn evict_in_memory_caches(&self) {
+        self.inventory_scan_cache_present
+            .store(false, Ordering::Release);
+        if let Ok(mut guard) = self.inventory_scan_cache.write() {
+            *guard = None;
+        }
+        if let Some(pool) = &self.read_pool {
+            let _ = pool.close_idle_connections();
+        }
+        if let Ok(conn) = self.conn.try_lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+    }
+
+    /// Whether the in-memory `InventoryScanCache` is currently populated
+    /// (lock-free atomic read).
+    pub fn has_inventory_scan_cache(&self) -> bool {
+        self.inventory_scan_cache_present.load(Ordering::Acquire)
     }
 
     /// Lock a read connection for SELECT queries.
@@ -400,12 +451,18 @@ impl StoreReader {
 pub struct Store {
     reader: StoreReader,
     db_path: PathBuf,
+    open_options: StoreOpenOptions,
 }
 
 impl Store {
     /// Return the SQLite database file path (or `":memory:"` for in-memory stores).
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Return the SQLite cache/mmap budgets configured when this store was opened.
+    pub fn open_options(&self) -> StoreOpenOptions {
+        self.open_options
     }
 
     /// Trigger a PASSIVE WAL checkpoint and return statistics.
@@ -524,12 +581,16 @@ pub struct BulkWriteGuard<'s> {
 impl Drop for BulkWriteGuard<'_> {
     fn drop(&mut self) {
         if let Ok(conn) = self.store.reader.conn.lock() {
-            if let Err(e) = conn.execute_batch(
+            let opts = self.store.open_options;
+            let write_cache_kib = opts.write_cache_kib.max(1024);
+            let sql = format!(
                 "PRAGMA synchronous = NORMAL;
                  PRAGMA foreign_keys = ON;
-                 PRAGMA cache_size = -65536;     -- 64 MB
-                 PRAGMA mmap_size = 268435456;   -- 256 MB",
-            ) {
+                 PRAGMA cache_size = -{write_cache_kib};
+                 PRAGMA mmap_size = {};",
+                opts.mmap_size_bytes
+            );
+            if let Err(e) = conn.execute_batch(&sql) {
                 tracing::error!(
                     ?e,
                     "BulkWriteGuard: failed to restore PRAGMA defaults after bulk write"

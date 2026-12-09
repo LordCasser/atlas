@@ -14,15 +14,23 @@ use super::*;
 fn make_project_tools() -> Vec<Tool> {
     vec![Tool {
         name: "project".into(),
-        description: "Open, inspect, or list files in a project. Use action='open' to synchronously activate a project backed by project/.atlas/atlas.db; MCP open never indexes or scans the whole tree. Explicit indexing is CLI-only (`atlas index`). action='status' reports the active project and focus state; action='files' lists known project files.".into(),
+        description: "Open, close, list, refresh, inspect, or list files in projects. Use action='open' to synchronously open (or reuse) a project slot backed by project/.atlas/atlas.db; MCP open never indexes or scans the whole tree. Explicit indexing is CLI-only (`atlas index`). action='close' synchronously drains in-flight calls and releases SQLite/background handles. action='list' reports all open project slots. action='refresh' incrementally invalidates and updates a known list of changed_paths without full-tree scanning. action='status' reports project and focus state; action='files' lists known project files.".into(),
         input_schema: ToolInputSchema::object(
             json!({
                 "action": {
                     "type": "string",
-                    "enum": ["open", "status", "files"],
-                    "description": "Operation: 'open' activates a project, 'status' shows overview, 'files' lists known project files."
+                    "enum": ["open", "close", "list", "status", "files", "refresh"],
+                    "description": "Operation: 'open' opens/activates a project slot, 'close' drains and releases a slot, 'list' shows all open slots, 'refresh' incrementally synchronizes changed_paths, 'status' shows overview, 'files' lists known project files."
                 },
-                "project_path": { "type": "string", "description": "Absolute path to the project directory to open (required for action='open')." },
+                "project_path": { "type": "string", "description": "Absolute path to the target project directory (required for action='open'; optional slot selector for action='close', 'refresh', 'status', 'files')." },
+                "activate": { "type": "boolean", "description": "For action='open': set this project as the default active project (default: true). Set false to open a slot for explicit project_path routing without moving the default project." },
+                "drain_timeout_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "description": "For action='close' or action='refresh': max milliseconds to wait for in-flight tool calls on this project to finish before returning project_busy (default: 5000, hard max: 60000)." },
+                "changed_paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": 1000,
+                    "description": "For action='refresh': required array of repository-relative POSIX file paths (max 1000 unique paths) added, modified, or deleted since the last sync."
+                },
                 "verbose": { "type": "boolean", "description": "Include verbose details (action='status')." },
                 "limit": { "type": "integer", "maximum": 1000, "description": "Max files returned (action='files', default 500, hard max 1000)." },
                 "language": { "type": "string", "description": "Filter files by language (action='files', e.g. 'rust', 'typescript')." },
@@ -445,6 +453,22 @@ fn make_task_tools() -> Vec<Tool> {
     ]
 }
 
+fn attach_optional_project_path(tool: &mut Tool) {
+    let mut obj = tool.input_schema.clone().into_object();
+    if let Some(serde_json::Value::Object(props)) = obj.get_mut("properties")
+        && !props.contains_key("project_path")
+    {
+        props.insert(
+            "project_path".to_string(),
+            json!({
+                "type": "string",
+                "description": "Optional absolute path of an already-open project slot to target for this call without changing the default active project."
+            }),
+        );
+    }
+    tool.input_schema = ToolInputSchema::from_object(obj);
+}
+
 pub fn make_all_tools() -> Vec<Tool> {
     let mut tools = Vec::new();
     tools.extend(make_project_tools());
@@ -456,6 +480,9 @@ pub fn make_all_tools() -> Vec<Tool> {
     tools.extend(make_domain_rules_tools());
     tools.extend(make_fp_dispatch_tools());
     tools.extend(make_task_tools());
+    for tool in &mut tools {
+        attach_optional_project_path(tool);
+    }
     tools
 }
 

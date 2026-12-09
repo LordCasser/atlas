@@ -6,7 +6,7 @@ Loaded on demand from [SKILL.md](../SKILL.md).
 
 | Role | Allowed |
 |------|---------|
-| **Agent (this skill)** | MCP only: `project` open/status/files, search, graph, trace, resume, … |
+| **Agent (this skill)** | MCP only: `project` open/close/list/status/files/refresh, search, graph, trace, resume, … |
 | **Operator / human** | May run CLI `atlas index` / `sync` offline if they want a project-wide cache |
 
 **Agents must not run `atlas index` (any analysis mode) or whole-tree `atlas sync`.**
@@ -25,6 +25,10 @@ Start MCP:
 
 ```bash
 atlas mcp
+# Multi-project / worktree tuning (all optional):
+# atlas mcp --max-open-projects 4 --max-concurrent-calls 4 \
+#   --sqlite-cache-mb 16 --sqlite-mmap-mb 64 \
+#   --idle-snapshot-evict-secs 300 --cas-dir ~/.cache/atlas-cas --cas-max-mb 1024
 ```
 
 There is **no** `storage` parameter on open (single persistent SQLite only).
@@ -81,8 +85,9 @@ Use **resume**, not full index, when the first answer is thin.
 
 | Task | Tool | Key arguments |
 |------|------|----------------|
-| Open | `project(action="open")` | `project_path` required |
-| Status / files | `project(action="status"\|"files")` | optional filters |
+| Open / close / list | `project(action="open"\|"close"\|"list")` | `project_path` required on `open`; optional `activate` / `drain_timeout_ms` |
+| Incremental refresh | `project(action="refresh")` | `changed_paths` (<= 1000 repo-relative paths); atomic delta invalidation |
+| Status / files | `project(action="status"\|"files")` | optional `project_path` and filters |
 | Search | `search` | `query` + **`scope`** |
 | Detail / context / usages | `symbol` | `view` |
 | Calls | `calls` | incoming/outgoing are fixed one hop; only `direction=both` honors depth |

@@ -19,18 +19,21 @@ use std::sync::Arc;
 
 use db::Store;
 
+use crate::cas_cache::CasCache;
+
 // Dataflow ensure implementation (crate formerly named `lazy`).
 pub use focus_materialize::LazyDataflowService;
 
 pub use structural::{
     CandidateProvider, DefaultCandidateProvider, EnsureStructuralResult, LazyStructuralService,
-    rebuild_structural_for_file,
+    rebuild_structural_for_file, rebuild_structural_for_file_with_cas,
 };
 
 /// Shared inner stack (one configuration identity for all clones).
 struct FocusMaterializeInner {
     structural: LazyStructuralService,
     dataflow: LazyDataflowService,
+    cas_cache: Option<Arc<CasCache>>,
 }
 
 /// Single Focus-owned materialize stack for one store / project root.
@@ -47,19 +50,31 @@ impl FocusMaterialize {
     ///
     /// Wires structural self-heal into dataflow exactly once.
     pub fn open(store: Arc<Store>, project_root: Option<PathBuf>) -> Self {
-        let structural = LazyStructuralService::new(store.clone(), project_root.clone());
+        Self::open_with_cas(store, project_root, None)
+    }
+
+    /// Open the sole materialize configuration with an optional shared [`CasCache`].
+    pub fn open_with_cas(
+        store: Arc<Store>,
+        project_root: Option<PathBuf>,
+        cas_cache: Option<Arc<CasCache>>,
+    ) -> Self {
+        let structural = LazyStructuralService::new(store.clone(), project_root.clone())
+            .with_cas_cache(cas_cache.clone());
         let store_for_rebuild = store.clone();
         let root_for_rebuild = project_root.clone();
+        let cas_for_rebuild = cas_cache.clone();
         // `with_structural_rebuilder` is the only public dataflow constructor;
         // always requires a rebuilder (unconfigured services are unrepresentable).
         let dataflow = LazyDataflowService::with_structural_rebuilder(
             store,
             project_root,
             Arc::new(move |file_id| {
-                rebuild_structural_for_file(
+                rebuild_structural_for_file_with_cas(
                     &store_for_rebuild,
                     root_for_rebuild.as_deref(),
                     &file_id,
+                    cas_for_rebuild.as_deref(),
                 )
             }),
         );
@@ -67,8 +82,14 @@ impl FocusMaterialize {
             inner: Arc::new(FocusMaterializeInner {
                 structural,
                 dataflow,
+                cas_cache,
             }),
         }
+    }
+
+    /// Optional shared content-addressed extraction & bloom cache attached to this stack.
+    pub fn cas_cache(&self) -> Option<&Arc<CasCache>> {
+        self.inner.cas_cache.as_ref()
     }
 
     /// Structural ensure service (Focus materialize).
@@ -103,6 +124,7 @@ pub fn from_parts_for_test(
         inner: Arc::new(FocusMaterializeInner {
             structural,
             dataflow,
+            cas_cache: None,
         }),
     }
 }

@@ -108,6 +108,24 @@ impl Store {
         Ok(files.len())
     }
 
+    /// Fetch the persisted 256-byte `token_bloom` blob for `file_id`, if any.
+    pub fn find_file_inventory_token_bloom(
+        &self,
+        file_id: &FileId,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let conn = self.lock_read();
+        let res = conn.query_row(
+            "SELECT token_bloom FROM file_inventory WHERE file_id = ?1",
+            params![file_id],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        );
+        match res {
+            Ok(bloom) => Ok(bloom),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Persist a batch of computed 256-byte `TokenBloom` bitmaps in a single transaction.
     pub fn update_file_token_blooms_batch(
         &self,
@@ -123,7 +141,7 @@ impl Store {
             let mut stmt = tx.prepare_cached(
                 "UPDATE file_inventory
                  SET token_bloom = ?1, bloom_mtime = ?2, bloom_size = ?3
-                 WHERE file_id = ?4",
+                 WHERE file_id = ?4 AND mtime = ?2 AND size = ?3",
             )?;
             for item in updates {
                 updated += stmt.execute(params![
@@ -226,6 +244,9 @@ impl Store {
                 complete,
                 rows: Arc::clone(&rows_arc),
             }));
+            self.reader
+                .inventory_scan_cache_present
+                .store(true, Ordering::Release);
         }
         Ok((rows_arc, complete))
     }

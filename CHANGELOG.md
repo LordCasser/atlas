@@ -4,6 +4,90 @@ All notable changes to Atlas will be documented in this file.
 
 ---
 
+## [1.8.0] - 2026-12-09
+
+Atlas 1.8.0 introduces single-process multi-project MCP slots with per-request
+`project_path` routing and bounded resource budgets, cross-worktree atomic
+sharded `FileFacts` CAS caching, online incremental `project(action="refresh")`
+delta invalidation, and explicit `PostExtractPolicy` decoupling for downstream
+engine consumers.
+
+### Upgrading
+
+- **No schema change**: Atlas 1.8.0 remains on SQLite Schema V6. Existing
+  1.7.2 `.atlas/atlas.db` databases open directly without rebuilding.
+- **Backward-compatible MCP surface**: All 15 short-name tools remain frozen.
+  Single-project MCP clients continue working without passing `project_path`.
+
+### Multi-Project MCP Slots & Resource Control
+
+- **Single-process `ProjectRegistry` with per-request routing**: One `atlas mcp`
+  server can keep up to `--max-open-projects` (default `4`, `1..=64`) projects
+  open concurrently. Every frozen MCP tool accepts optional `project_path` to
+  route requests without changing the default active project, and never
+  implicitly opens an unopened target.
+- **Slot lifecycle & structured errors**: Added `project(action="close")`
+  (synchronous in-flight drain via `drain_timeout_ms`, default `5000`, max
+  `60000`, `Weak<Store>` release verification, Linux glibc `malloc_trim(0)`, and
+  raw/ancestor alias matching even when a symlinked worktree directory was
+  deleted before `close`), `project(action="list")`, and `activate: bool`
+  (default `true`) on `project(action="open")`. Full-capacity opens reserve idle
+  LRU slots transactionally (`SlotState::Evicting`, rolling back cleanly on open
+  failure or panic) and fast-fail when all slots are busy. Added 4
+  machine-readable JSON error codes (`isError: true`): `project_not_open`
+  (`retryable: false`), `project_slots_busy` (`retryable: true`, reporting
+  `open_slots`/`opening_slots`/`max_slots`), `project_busy` (`retryable: true`),
+  and `project_mismatch` (`retryable: false`).
+- **Dual gates & weak task/MRTR bindings**: Separated business queries
+  (`blocking_gate`, `--max-concurrent-calls`, default `4`) from control-plane
+  `project(open|close|list|refresh)` (`control_gate`) with strict
+  `permit → spawn_blocking → ProjectLease` ordering so saturated queries cannot
+  starve or deadlock `close`/`refresh`. MCP Query Tasks and MRTR delete
+  confirmations retain only `(project_root, Weak<ActiveProject>)` and verify
+  pointer identity inside the registry lock without holding leases across async
+  waits. `resume_query` and `tasks(query_id)` route by registered owner and
+  enforce `project_mismatch`.
+- **SQLite memory budgets & epoch-isolated idle soft-eviction**: Added
+  `StoreOpenOptions` (`--sqlite-cache-mb`, default `16`, `4..=512`;
+  `--sqlite-mmap-mb`, default `64`, `0..=1024`, `0` disables mmap) propagated to
+  write connections, `LazyReadPool`, and `BulkWriteGuard::drop`. Periodic idle
+  soft-eviction (`--idle-snapshot-evict-secs`, default `300`, `0` disables)
+  reclaims `GraphSnapshot`, `InventoryScanCache`, `TraceEngine` snippet cache,
+  and idle read-pool connections under `SlotState::SoftEvicting` without closing
+  the slot or wedging `LazyRefreshQueue`. Parallel background cancellation in
+  `FocusRuntime::drop` propagates `CancelCheck` through Focus dataflow/closure
+  work.
+
+### Cross-Worktree CAS Cache, Delta Refresh & Engine Facade
+
+- **Atomic sharded `FileFacts` CAS cache (`--cas-dir`, `--cas-max-mb`)**: Added
+  an optional disk content-addressed cache (`atlas_engine::CasCache`, default
+  budget `1024` MiB, `0` unlimited; 8 MiB per-entry cap) shared across linked
+  worktrees in `FocusMaterialize` (structural & rebuild paths). Cache keys bind
+  `content_hash`, `rel_path`, `language`, `extractor_version` (including
+  `DATAFLOW_ANALYZER_VERSION` and compiled 14-language feature fingerprint), and
+  `PostExtractPolicy`, with atomic temp-file renames, corruption fail-open, and
+  60-second cooldown `1.1x → 0.8x` LRU eviction.
+- **Online `project(action="refresh", changed_paths=[...])`**: Accepts up to
+  1,000 repository-relative paths, rejects absolute paths, `..` traversal, and
+  symlink escapes before touching SQLite, quiesces `BootstrapManager`,
+  `FocusScheduler`, and `GraphState` background rebuilds under
+  `SlotState::Refreshing`, clears Focus/Graph/Trace caches, executes
+  single-transaction FK-safe delta invalidation (`Store::apply_delta_refresh`,
+  cleaning Focus tables, affected `function_pointer_annotations`, dangling
+  cross-file references/inbound edges, and importer `resolution_fingerprint`),
+  and honestly downgrades `FullCache` back to Focus mode (with automatic Tier 0
+  inventory backfill on CLI-indexed stores) only when semantic changes occur.
+  `update_file_token_blooms_batch` uses `(mtime, size)` optimistic locking to
+  prevent stale background writes from resurrecting refreshed rows.
+- **`PostExtractPolicy` decoupling**: Added `PostExtractPolicy` (`None` |
+  `LinuxKernel`) and `extract_file_with_policy` on `extraction` and the
+  `atlas-engine` facade (preserving `LinuxKernel` as the default for
+  `extract_file_with_mode`), alongside `CancelCheck`, `StoreOpenOptions`,
+  `CasCache`, `CasCacheConfig`, `DeltaRefreshUpsert`, and `DeltaRefreshOutcome`.
+
+---
+
 ## [1.7.2] - 2026-11-29
 
 Atlas 1.7.2 removes all external CLI subprocess dependencies (`rg`, `git`, `kill`),

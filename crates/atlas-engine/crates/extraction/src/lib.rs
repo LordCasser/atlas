@@ -49,7 +49,7 @@ pub use cancel::CancelCheck;
 pub use cfg_builder::{CfgBuilder, CfgResult};
 pub use dataflow_builder::{DataFlowBuilder, DataFlowResult};
 pub use error::{ExtractionFailure, ExtractionFailureKind};
-pub use extract::extract_file_with_mode;
+pub use extract::{extract_file_with_mode, extract_file_with_policy};
 pub use extraction_pool::{EXTRACTION_POOL, EXTRACTION_STACK_SIZE, extraction_pool};
 pub use frontend::{
     FrontendParts, ImportExtractorSpec, LanguageFrontend, LexicalBindingSpec, ParserSpec,
@@ -61,7 +61,10 @@ pub use languages::cpp::templates::template_call as cpp_template_call;
 pub use languages::{available_languages, create_frontend};
 pub use lexical_binder::{LexicalBinder, LexicalBindingResult};
 pub use mode::{ExtractionMode, parse_analysis_mode};
-pub use post_extract::{AugmentResult, LinuxAugmenter, apply_post_extract_hooks};
+pub use post_extract::{
+    AugmentResult, LinuxAugmenter, PostExtractPolicy, apply_post_extract_hooks,
+    apply_post_extract_hooks_with_policy,
+};
 pub use reaching_defs::UseDefResult;
 pub use scope_tree::build_scope_tree;
 pub use semantic_binder::SemanticBinder;

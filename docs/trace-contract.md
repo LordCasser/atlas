@@ -337,7 +337,8 @@ The `kind` parameter selects the trace mode.
       "from": { "description": "Source qualified symbol name or SymbolSelector object (required for kind='forward')." },
       "to": { "description": "Target qualified symbol name or SymbolSelector object (required for kind='forward')." },
       "max_depth": { "type": "integer", "description": "Maximum traversal depth (default varies by kind)." },
-      "include_roots": { "type": "array", "items": { "type": "string" }, "description": "Optional request-scoped C/C++ include search roots." }
+      "include_roots": { "type": "array", "items": { "type": "string" }, "description": "Optional request-scoped C/C++ include search roots." },
+      "project_path": { "type": "string", "description": "Optional open project path for multi-project routing without changing the default active project." }
     },
     "required": []
   }
@@ -346,7 +347,10 @@ The `kind` parameter selects the trace mode.
 
 Runtime validation remains kind-specific: `point` and `variable` require a
 file (`file_path` or `file_id`) plus `line` and `column`; `callers` requires
-`symbol`; `forward` requires `from` and `to`.
+`symbol`; `forward` requires `from` and `to`. When `project_path` targets a
+project that is not currently open in the MCP registry, the server returns a
+structured JSON error (`code: "project_not_open"`, `isError: true`) without
+implicitly opening it.
 
 ### The `trace` tool returns `CallToolResult`:
 

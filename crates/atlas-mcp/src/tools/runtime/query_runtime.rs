@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use atlas_engine::FocusMaterialize;
@@ -29,6 +29,8 @@ use atlas_engine::focus::runtime::{AccessStrategy, FocusResult, FocusRuntime};
 use atlas_engine::{FileId, QueryNeed};
 
 use super::cache_state::CacheState;
+use super::graph_runtime::GraphRuntime;
+use super::job_runtime::JobRuntime;
 use crate::tools::lazy_refresh::LazyRefreshQueue;
 
 /// Controls focus-driven lazy extraction for queries.
@@ -46,6 +48,9 @@ pub struct QueryRuntime {
     /// Lock-free handle to `BootstrapManager::tier0_complete` so concurrent
     /// readers (e.g. `search`) never block behind `FocusRuntime::prepare()`.
     tier0_complete: Arc<AtomicBool>,
+    /// Lock-free count of queued + in-flight background Focus jobs so
+    /// `ProjectRegistry` never touches SQLite or locks under its global mutex.
+    active_background_jobs: Arc<AtomicUsize>,
     pub cache: CacheState,
     pub lazy_refresh_queue: Arc<LazyRefreshQueue>,
     store: Arc<Store>,
@@ -66,10 +71,12 @@ impl QueryRuntime {
         };
         let runtime = FocusRuntime::new(store.clone(), project_root, materialize);
         let tier0_complete = runtime.tier0_complete_flag();
+        let active_background_jobs = runtime.active_background_jobs_counter();
         let focus_runtime = Mutex::new(runtime);
         Self {
             focus_runtime,
             tier0_complete,
+            active_background_jobs,
             cache,
             lazy_refresh_queue,
             store,
@@ -149,6 +156,68 @@ impl QueryRuntime {
     /// Start Focus bootstrap without waiting for project-wide discovery.
     pub fn ensure_focus_started(&self) {
         self.focus_runtime.lock().unwrap().ensure_started();
+    }
+
+    /// Lock-free count of queued + in-flight background Focus jobs.
+    pub fn active_background_jobs_count(&self) -> usize {
+        self.active_background_jobs.load(Ordering::Acquire)
+    }
+
+    /// Quiesce all background threads (`BootstrapManager`, `FocusScheduler`,
+    /// `GraphState` rebuild), clear all in-memory Focus/Graph/Snapshot caches,
+    /// run `refresh_fn`, and re-detect `GraphRuntime` provenance so a downgraded
+    /// whole-repo cache immediately falls back to Focus mode (DEBT-8 purity helper).
+    pub fn quiesce_and_reset_for_refresh<T, F>(
+        &self,
+        graph_runtime: &GraphRuntime,
+        job_runtime: &JobRuntime,
+        changed_file_ids: &[FileId],
+        refresh_fn: F,
+    ) -> T
+    where
+        F: FnOnce() -> T,
+    {
+        // 1. Quiesce and join any background graph rebuild thread, advance epoch,
+        //    drop the in-memory graph snapshot, and reset LazyRefreshQueue.
+        graph_runtime
+            .state
+            .quiesce_rebuild_for_refresh(&self.lazy_refresh_queue);
+
+        // 2. Clear cached query snapshots (their focus results & closure IDs
+        //    are invalidated by the refresh).
+        job_runtime
+            .query_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        // 3. Stop/join BootstrapManager + FocusScheduler, wipe Focus caches
+        //    (hot_regions, file_focus_jobs, warmed_investigation_files,
+        //    ClosureEngine/ImportResolver, JobTracker, verified_type_ranges),
+        //    execute the SQLite delta transaction, and restart bootstrap as needed.
+        let outcome = self
+            .focus_runtime
+            .lock()
+            .unwrap()
+            .run_delta_refresh(changed_file_ids, refresh_fn);
+
+        // 4. Refresh repo-cache/signature memos and downgrade GraphRuntime
+        //    EdgeProvenance (RepoCanonical -> FocusScoped) honestly.
+        *self
+            .cache
+            .cached_repo_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        if let Ok(sig) = self.store.index_signature() {
+            *self
+                .cache
+                .cached_signature
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = sig;
+        }
+        graph_runtime.detect_and_set_mode(&self.store);
+        graph_runtime.mark_graph_fresh();
+        outcome
     }
 
     /// Whether background Tier 0 has discovered the complete project inventory

@@ -68,9 +68,27 @@ fn main() -> anyhow::Result<()> {
             atlas_cli::commands::files::run(&project)?;
         }
         #[cfg(feature = "mcp")]
-        Commands::Mcp { project } => {
+        Commands::Mcp {
+            project,
+            max_open_projects,
+            max_concurrent_calls,
+            sqlite_cache_mb,
+            sqlite_mmap_mb,
+            idle_snapshot_evict_secs,
+            cas_dir,
+            cas_max_mb,
+        } => {
             let _span = tracing::info_span!("mcp", project = %project).entered();
-            atlas_cli::commands::mcp::run(&project)?;
+            let config = atlas_mcp::McpServerConfig {
+                max_open_projects: usize::from(max_open_projects),
+                max_concurrent_calls: usize::from(max_concurrent_calls),
+                sqlite_cache_mb,
+                sqlite_mmap_mb,
+                idle_snapshot_evict_secs,
+                cas_dir,
+                cas_max_mb,
+            };
+            atlas_cli::commands::mcp::run_with_config(&project, config)?;
         }
     }
 

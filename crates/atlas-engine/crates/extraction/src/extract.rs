@@ -82,7 +82,8 @@ fn tl_parse(
     })
 }
 
-/// Like [`extract_file_with_mode`] but cancellation-aware.
+/// Extract facts from a decoded source file with explicit mode and default
+/// Atlas mainline post-extract policy ([`crate::PostExtractPolicy::LinuxKernel`]).
 ///
 /// Checks `token.is_cancelled()` at strategic checkpoints and returns a typed
 /// [`ExtractionFailureKind::Cancelled`] error if the budget is exhausted.
@@ -93,6 +94,31 @@ pub fn extract_file_with_mode(
     source: &str,
     content_hash: &str,
     mode: ExtractionMode,
+    token: &dyn CancelCheck,
+) -> Result<FileFacts> {
+    extract_file_with_policy(
+        frontend,
+        file_id,
+        file_path,
+        source,
+        content_hash,
+        mode,
+        crate::PostExtractPolicy::LinuxKernel,
+        token,
+    )
+}
+
+/// Extract facts from a decoded source file with explicit mode and
+/// [`crate::PostExtractPolicy`] control.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_file_with_policy(
+    frontend: &LanguageFrontend,
+    file_id: FileId,
+    file_path: &Path,
+    source: &str,
+    content_hash: &str,
+    mode: ExtractionMode,
+    policy: crate::PostExtractPolicy,
     token: &dyn CancelCheck,
 ) -> Result<FileFacts> {
     let _span =
@@ -274,7 +300,7 @@ pub fn extract_file_with_mode(
             cfg_failed: false,
             layer: "manifest".to_string(),
         };
-        crate::post_extract::apply_post_extract_hooks(&mut facts, source);
+        crate::post_extract::apply_post_extract_hooks_with_policy(&mut facts, source, policy);
         return Ok(facts);
     }
 
@@ -456,7 +482,7 @@ pub fn extract_file_with_mode(
                     .ok_or_else(|| cancelled_error(file_path, language))?,
             );
         }
-        crate::post_extract::apply_post_extract_hooks(&mut facts, source);
+        crate::post_extract::apply_post_extract_hooks_with_policy(&mut facts, source, policy);
         return Ok(facts);
     }
 
@@ -1126,7 +1152,7 @@ pub fn extract_file_with_mode(
         );
     }
     // Shared index/lazy post-extract (EXPORT_SYMBOL, initcall, …).
-    crate::post_extract::apply_post_extract_hooks(&mut facts, source);
+    crate::post_extract::apply_post_extract_hooks_with_policy(&mut facts, source, policy);
     Ok(facts)
 }
 

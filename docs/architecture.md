@@ -1315,12 +1315,14 @@ Progress token 只影响观测通道，不改变终态策略：
 
 ### 11.3 MCP
 - 基于 `rmcp` 的 stdio JSON-RPC transport。
-- `ToolRouter::call_tool` 及其 SQLite/Focus/18s settle 循环是同步工作，`rmcp` async handler 必须把整次调用送入有固定并发闸门的 Tokio blocking pool；不得占用 async worker 等待同步物化，也不得无界创建 blocking 任务。
+- `ToolRouter::call_tool` 及其 SQLite/Focus/18s settle 循环是同步工作，`rmcp` async handler 必须按严格单向顺序 `gate permit → spawn_blocking → ProjectLease` 将整次调用送入有界 Tokio blocking pool；业务查询使用 `blocking_gate`（默认并发 4，由 `--max-concurrent-calls` 配置），控制面 `project(open|close|list|refresh)` 使用独立 `control_gate`，避免满载查询饿死或死锁 `close`/`refresh`。
+- **单进程多项目槽位（`ProjectRegistry`）**：进程内支持同时打开最多 `--max-open-projects`（默认 4，1..=64）个项目槽位。全部 15 个冻结工具均接受可选 `project_path` 做请求级路由（不改变默认活跃项目；目标未打开时直接返回结构化错误 `project_not_open` 而不隐式打开）。`project(action="open")` 支持 `activate`（默认 `true`），满槽时按事务型 `SlotState::Evicting` 预留空闲 LRU 槽位（打开失败或 panic 自动回滚），全部繁忙时快速失败返回 `project_slots_busy`（`retryable: true`）；`project(action="close")` 排空 `in_flight` 并同步释放 `ActiveProject`/`Store` 与后台线程（Linux glibc 触发 `malloc_trim(0)`），支持符号链接目录被外部提前删除后的别名匹配；后台周期性软回收超过 `--idle-snapshot-evict-secs`（默认 300s）空闲槽位的内存 `GraphSnapshot`、`InventoryScanCache`、`TraceEngine` 源码缓存与空闲 SQLite 读连接（经 `SlotState::SoftEvicting` 串行化，避免与并发图查询竞态）。MCP Query Tasks 与 MRTR 删除确认仅持有 `(project_root, Weak<ActiveProject>)`，在锁内按指针身份校验取租而不阻塞 `close`。`resume_query` 与 `tasks(query_id)` 按 `query_owners` 路由并校验 `project_mismatch`。
+- **跨 Worktree 共享 CAS 与增量刷新**：配置 `--cas-dir` / `--cas-max-mb`（默认 1024 MiB）时，`FocusMaterialize` 经分片原子文件 `CasCache` 跨 worktree 复用单文件 `FileFacts`（按 `content_hash + rel_path + language + extractor_version/DATAFLOW_ANALYZER_VERSION + feature 指纹` 寻址，损坏 fail-open，60s 冷却 `1.1x → 0.8x` 回收）。`project(action="refresh", changed_paths=[...])`（单次上限 1000 路径，拒绝绝对路径、`..` 与符号链接逃逸）通过 `SlotState::Refreshing` 排他门控静默全部后台线程并清空 Focus/Graph/Snippet 内存缓存，在单事务中完成外键安全的 delta 清理与 `file_inventory` 更新，并在存在真实语义变更时主动撤销全仓缓存权威降级回 Focus 模式。
 - **15 个工具**：MCP 工具面使用 open-first focus 机制；所有工具使用短名（无 `atlas_` 前缀）。`index` 和旧 task/wait 工具已移出 MCP。
 
 | 组 | 工具 |
 |----|------|
-| Project | `project(action="open\|status\|files")` |
+| Project | `project(action="open\|close\|list\|status\|files\|refresh")` |
 | Symbol | `search`, `symbol(view="detail\|context\|usages")` — 主参数 `symbol` |
 | Graph / Impact | `calls(direction="incoming\|outgoing\|both", edge_kinds=[...])`, `explore`, `path`, `impact` |
 | File Graph | `file_dependencies(file_path, direction="incoming\|outgoing\|both", analysis="manifest\|structural")` |
@@ -1334,8 +1336,8 @@ Progress token 只影响观测通道，不改变终态策略：
 - 后台 closure 完成时通过 `JobTracker::record_built_files` 同时写入两种视图：按 job 保留的 built-files 历史供 `resume_query` 判定与重放，以及 project-wide、去重、一次性消费的 graph-refresh 集合。`maybe_refresh_graph()` 不依赖 `replay_focus_result`，会在 `take_incremental_batch` 之前经 `FocusRuntime::take_background_refresh_files` / `QueryRuntime::record_background_built_files` drain 后者到 lazy 刷新队列。因此 fresh 请求、resume replay 和不携带 query snapshot 的 file-focused warming 都共享同一刷新边界；无需 engine 回调 listener 或 MCP 跨请求保存 closure ID。重复 drain 为空，resume 的 `materialized_files()` 与刷新队列去重保持幂等。
 - file-focused warming 只允许按目录合并已经进入 `files` 表的候选；仅存在于 `file_inventory` 的 deferred 候选必须各自成为 seed，因为 `SameDirectory` 不从 inventory 扩展。每个窗口同时记录其必需 seed：窗口完成但 seed 仍无 structural facts 时视为终态无进展，后续 `resume_query` 发布已有 `closure_boundary` gap，不得重新排入同一窗口形成永久 ready/retry 循环。
 - 当 handler 内部触发 lazy structural 并写入新 facts（如 `symbol(view="context")` 的 Tier 3 解析），handler 显式调用 `force_refresh_graph()`（跳过缓存冷却），确保 graph 包含刚解析的边。
-- `project(action="open")` 不索引，只同步激活项目并打开持久化的 `project/.atlas/atlas.db`；MCP 不暴露 storage mode。
-- MCP 查询路径不探测或同步整个工作树。磁盘文件与持久化索引的全项目同步由显式 CLI `atlas sync`/`atlas index` 负责；查询触发的 lazy extraction 只更新当前 scope/closure，并通过 `tasks`、`query_id` 和 analysis envelope 暴露状态。
+- `project(action="open")` 不索引，只同步激活项目并打开持久化的 `project/.atlas/atlas.db`（透传 `--sqlite-cache-mb`/`--sqlite-mmap-mb` 预算）；MCP 不暴露 storage mode。
+- MCP 查询路径不探测或同步整个工作树。已知小范围变更集合（`<= 1000` 相对路径）可通过 `project(action="refresh", changed_paths=[...])` 在线增量刷新并失效受影响 facts/graph；全项目磁盘扫描与持久化索引同步仍由显式 CLI `atlas sync`/`atlas index` 负责；查询触发的 lazy extraction 只更新当前 scope/closure，并通过 `tasks`、`query_id` 和 analysis envelope 暴露状态。
 - 显式全项目索引只通过 CLI `atlas index` 执行。
 - `search` 的 `scope` 永远强制参数；scope 同时是结果边界和 focus seed，即使存在满足 Structural 查询的整仓缓存也不省略。
 - `file_dependencies(analysis="manifest")` 只读取当前 DB 中的 import/include/edge facts，不启动 Focus；覆盖不足时以终态 `manifest_catalog_incomplete` gap 表达，不返回 retry。`analysis="structural"` 的 ToolContract 与 handler 都要求 CallGraph，并对文件邻域做可恢复 Focus refinement。
@@ -1348,7 +1350,7 @@ Progress token 只影响观测通道，不改变终态策略：
   不对序列化文本做 25KB 字节切片。
 
 ### 11.4 CLI
-核心命令：`status`, `doctor`, `index`, `sync`, `files`, `mcp`。
+核心命令：`status`, `doctor`, `index`, `sync`, `files`, `mcp`。其中 `atlas mcp` 额外提供单进程多项目与共享 CAS 参数：`--max-open-projects`（默认 4，1..=64）、`--max-concurrent-calls`（默认 4，1..=64）、`--sqlite-cache-mb`（默认 16，4..=512）、`--sqlite-mmap-mb`（默认 64，0..=1024，0 关闭）、`--idle-snapshot-evict-secs`（默认 300，0 关闭）、`--cas-dir <PATH>` 与 `--cas-max-mb`（默认 1024，0 无上限）。
 
 裸 `atlas` 启动交互式 TUI，使用当前目录的 `.atlas/atlas.db`。如果没有可用 DB
 或 schema 初始化失败，`atlas` 会先保留不可用 DB 为 `.corrupt.<timestamp>` 备份，
@@ -1490,9 +1492,10 @@ frontend/grammar 可用性和 capability profile。承载语言 feature 的 work
 - Corpus（大型多版本源码索引系统）不并入 Atlas 主体。
 - Corpus 以 Git blob/tag/path/version mapping 为核心索引模型，不复用 Atlas 的 path-based `FileId`。
 - 高层 `Engine::extract_file_with_mode` 只接受 project-relative `SourcePath` 并按路径生成
-  Atlas `FileId`。Corpus/blob 消费者只复用无 DB 的低层 extraction API，并显式传入
-  自己的 blob-centric `FileId`、parser path、source/hash 和 `ExtractionMode`；不得绕过
-  `SourcePath` 把绝对路径喂给高层 facade。
+  Atlas `FileId`。Corpus/blob 消费者只复用无 DB 的低层 extraction API（`extract_file_with_policy` /
+  `PostExtractPolicy`、`CancelCheck`），并显式传入自己的 blob-centric `FileId`、parser path、
+  source/hash、`ExtractionMode` 与 `PostExtractPolicy`；不得绕过 `SourcePath` 把绝对路径喂给高层 facade。
+- `atlas-engine` 同时导出 `StoreOpenOptions`、`CasCache`、`CasCacheConfig`、`DeltaRefreshUpsert` 与 `DeltaRefreshOutcome` 供受控资源预算、跨 worktree `FileFacts` CAS 复用与增量刷新调用，不破坏无 pipeline 内部机制泄露的 facade 约束。
 
 ## 15. 相关文档
 
@@ -1532,6 +1535,6 @@ frontend/grammar 可用性和 capability profile。承载语言 feature 的 work
 
 ### Linux 增强（post-extract hook）
 
-- **挂载点**：`extraction::apply_post_extract_hooks`，由 `extract_file_with_mode` 在所有成功返回路径调用（Manifest / ResolutionSymbols / Structural / Full / LazyDataflow）。
+- **挂载点**：`extraction::apply_post_extract_hooks`，由 `extract_file_with_policy(..., PostExtractPolicy::LinuxKernel)` 在所有成功返回路径调用（Manifest / ResolutionSymbols / Structural / Full / LazyDataflow）；`extract_file_with_mode` 默认使用 `PostExtractPolicy::LinuxKernel`，非 Linux / Corpus 消费者可显式传入 `PostExtractPolicy::None` 跳过内核专用增强。
 - **ResolutionSymbols 层**：仅 `EXPORT_SYMBOL` 标志被持久化。`initcall`/`module_init` 边和 `SYSCALL_DEFINE` diagnostics 仅持久化到完整的 `structural` 层（该层写入 `raw_edges`）。
 - **展示**：语言能力对用户只暴露 `CapabilityLevel` + `confidence_floor`；`FeatureMatrix` 细节用于内部门控，不在 doctor/status 默认输出中展开。

@@ -146,11 +146,22 @@ impl LazyDataflowLoader {
     ///
     /// Hard budget protection: if [`LAZY_DATAFLOW_BUDGET_MS`] is exceeded,
     /// remaining units are skipped and `EnsureResult.budget_exceeded` is set.
+    #[allow(dead_code)]
     pub(crate) fn ensure(
         store: &Store,
         window: &LazyWindow,
         project_root: Option<&std::path::Path>,
         trigger_query: Option<&str>,
+    ) -> Result<EnsureResult> {
+        Self::ensure_with_cancel(store, window, project_root, trigger_query, &())
+    }
+
+    pub(crate) fn ensure_with_cancel(
+        store: &Store,
+        window: &LazyWindow,
+        project_root: Option<&std::path::Path>,
+        trigger_query: Option<&str>,
+        cancel: &dyn extraction::CancelCheck,
     ) -> Result<EnsureResult> {
         // Cross-process: reject if CLI holds exclusive FileLock (no wait).
         // Shared diagnostic with filesync::FileLock via Store (Task 2 DRY).
@@ -171,6 +182,9 @@ impl LazyDataflowLoader {
             .sort_by_key(|(_, units)| units.iter().map(|u| estimate_unit_cost(u)).sum::<u64>());
 
         for (_file_id, units) in &sorted_groups {
+            if cancel.is_cancelled() {
+                anyhow::bail!("lazy dataflow build cancelled");
+            }
             // Budget guard — check before each file group
             if start.elapsed().as_millis() > LAZY_DATAFLOW_BUDGET_MS as u128 {
                 result.budget_exceeded = true;
@@ -218,17 +232,22 @@ impl LazyDataflowLoader {
             }
 
             // Step 3: Build dataflow for the file once
-            let payload =
-                match build_dataflow_for_file(store, units[0].file_id, window, project_root) {
-                    Ok(payload) => payload,
-                    Err(err) => {
-                        let msg = format!("{err:#}");
-                        for (_, job_id) in &claimed {
-                            let _ = store.fail_extraction_job(job_id, &msg);
-                        }
-                        return Err(err);
+            let payload = match build_dataflow_for_file(
+                store,
+                units[0].file_id,
+                window,
+                project_root,
+                cancel,
+            ) {
+                Ok(payload) => payload,
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    for (_, job_id) in &claimed {
+                        let _ = store.fail_extraction_job(job_id, &msg);
                     }
-                };
+                    return Err(err);
+                }
+            };
             result.budget_exceeded |= payload.budget_exceeded;
             result.incomplete |= payload.incomplete;
 
@@ -400,6 +419,7 @@ fn build_dataflow_for_file(
     file_id: FileId,
     window: &LazyWindow,
     project_root: Option<&std::path::Path>,
+    cancel: &dyn extraction::CancelCheck,
 ) -> Result<DataflowPayload> {
     // 1. Get file info
     let file_info = store
@@ -445,7 +465,7 @@ fn build_dataflow_for_file(
             window: window.clone(),
             callsites: store.find_callsites_by_file(&file_id)?,
         },
-        &(),
+        cancel,
     )?;
 
     anyhow::ensure!(

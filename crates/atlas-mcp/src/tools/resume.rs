@@ -79,7 +79,7 @@ impl ToolRouter {
 
         // Copy query_id before snapshot moves
         let original_query_id = query_id.to_string();
-        let replay_router = ToolRouter::for_resume(self.project(), snapshot.focus_result.clone());
+        let replay_router = self.for_resume(snapshot.focus_result.clone());
 
         // Re-dispatch to original handler using unified parameter names.
         // NOTE: Old snapshots with 'symbol_name'/'from_name'/'to_name' fields
@@ -158,21 +158,26 @@ impl ToolRouter {
         if let Some(generated_query_id) = generated_query_id
             && generated_query_id != original_query_id
         {
-            let project = self.project();
-            let mut snapshots = project
-                .job_runtime
-                .query_snapshots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let replay_focus_result = snapshots
-                .get(&generated_query_id)
-                .and_then(|snapshot| snapshot.focus_result.clone());
-            if let (Some(original), Some(replay_focus_result)) =
-                (snapshots.get_mut(&original_query_id), replay_focus_result)
             {
-                original.focus_result = Some(replay_focus_result);
+                let project = self.project();
+                let mut snapshots = project
+                    .job_runtime
+                    .query_snapshots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let replay_focus_result = snapshots
+                    .get(&generated_query_id)
+                    .and_then(|snapshot| snapshot.focus_result.clone());
+                if let (Some(original), Some(replay_focus_result)) =
+                    (snapshots.get_mut(&original_query_id), replay_focus_result)
+                {
+                    original.focus_result = Some(replay_focus_result);
+                }
+                snapshots.remove(&generated_query_id);
             }
-            snapshots.remove(&generated_query_id);
+            if let Some(reg) = self.project.registry() {
+                reg.unregister_query_owner(&generated_query_id);
+            }
         }
 
         // Mark as Ready if the re-run completed successfully

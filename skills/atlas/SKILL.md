@@ -9,7 +9,7 @@ description: >-
   scoped MCP tools; do not run atlas index from the agent (blocks large repos).
 license: MIT
 metadata:
-  version: "1.7.2"
+  version: "1.8.0"
   repository: https://github.com/lordcasser/atlas
 ---
 
@@ -231,18 +231,24 @@ body is withheld and only the outer ticket is returned.
 
 ### 5. After code edits (still MCP-first)
 
-- Re-run the same MCP tools / `resume_query`; Focus re-extracts dirty seed files as needed.
+- When you know the edited file list (`<= 1000` repo-relative paths), call
+  `project(action="refresh", changed_paths=[...])` to invalidate stale facts,
+  graph snapshots, and trace snippets in one atomic transaction without closing
+  the slot.
+- Otherwise re-run the same MCP tools / `resume_query`; Focus re-extracts dirty
+  seed files as needed.
 - Do **not** run whole-tree `atlas sync`/`index` from the agent. If the user already
   maintains a CLI cache, they manage it outside this skill.
 
 ## MCP tools (15)
 
-Native short names (hosts may prefix `atlas_`). Install/config:
-[references/tool-guide.md](references/tool-guide.md).
+Native short names (hosts may prefix `atlas_`). All 15 tools accept optional
+`project_path` to target an open slot without changing the default project.
+Install/config: [references/tool-guide.md](references/tool-guide.md).
 
 | Tool | Required | Notes |
 |------|----------|--------|
-| `project` | `project_path` on `open` | `open` / `status` / `files` |
+| `project` | `project_path` on `open`; `changed_paths` on `refresh` | `open` / `close` / `list` / `status` / `files` / `refresh` |
 | `search` | `query`, **`scope`** | Scope = boundary + focus seed |
 | `symbol` | `symbol` or position | `view`: detail / context / usages |
 | `calls` | `symbol` | incoming/outgoing=fixed one hop; only `both` honors `depth` |

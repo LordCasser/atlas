@@ -34,6 +34,7 @@ pub struct BootstrapManager {
     store: Arc<Store>,
     project_root: Option<PathBuf>,
     running: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     foreground_active: Arc<AtomicBool>,
     tier0_complete: Arc<AtomicBool>,
     tier0_notify: Arc<(Mutex<bool>, Condvar)>,
@@ -49,6 +50,7 @@ impl BootstrapManager {
             store,
             project_root,
             running: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
             foreground_active: Arc::new(AtomicBool::new(false)),
             tier0_complete: Arc::new(AtomicBool::new(false)),
             tier0_notify: Arc::new((Mutex::new(false), Condvar::new())),
@@ -72,20 +74,53 @@ impl BootstrapManager {
 
     /// Start background bootstrap thread. Idempotent — second call is a no-op.
     pub fn start(&mut self) {
+        self.start_inner(false, false);
+    }
+
+    /// Restart background bootstrap after a quiesced delta refresh.
+    ///
+    /// Forces Tier 0 whenever:
+    /// - Tier 0 had not yet completed before refresh stopped bootstrap (even if
+    ///   earlier scoped queries already populated some `files` rows), OR
+    /// - `file_inventory` has fewer rows than `files` (e.g. a CLI-indexed repo
+    ///   that just downgraded from `FullCache` to Focus and needs `file_inventory`
+    ///   backfilled so candidate scans can see all untouched files).
+    ///
+    /// Otherwise starts Tier 1 when deferred unbloomed `file_inventory` rows remain.
+    pub fn start_after_refresh(&mut self, tier0_was_complete: bool) {
+        let inventory_behind_files =
+            self.store.file_inventory_count().unwrap_or(0) < self.store.count_files().unwrap_or(0);
+        let force_tier0 = !tier0_was_complete || inventory_behind_files;
+        self.start_inner(force_tier0, true);
+    }
+
+    fn start_inner(&mut self, force_tier0: bool, allow_tier1_on_persistent: bool) {
         if self.running.load(Ordering::SeqCst) {
             return;
         }
+        // Reap any finished prior thread handle before spawning a fresh one.
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
 
-        // Persistent project facts are already the discovery source of truth.
-        let has_persistent_facts = self.store.file_inventory_count().unwrap_or(0) > 0
-            || self.store.count_files().unwrap_or(0) > 0;
-        if has_persistent_facts {
+        // Persistent project facts are already the discovery source of truth
+        // unless Tier 0 was interrupted or inventory lags behind CLI-indexed files.
+        let has_persistent_facts = !force_tier0
+            && (self.store.file_inventory_count().unwrap_or(0) > 0
+                || self.store.count_files().unwrap_or(0) > 0);
+        let has_unbloomed = allow_tier1_on_persistent
+            && has_persistent_facts
+            && self
+                .store
+                .get_unbloomed_inventory_files(1)
+                .map(|rows| !rows.is_empty())
+                .unwrap_or(false);
+        if has_persistent_facts && !has_unbloomed {
             self.mark_tier0_complete();
             self.tier1_hot_complete.store(true, Ordering::SeqCst);
             return;
         }
-
-        self.running.store(true, Ordering::SeqCst);
+        let skip_tier0 = has_persistent_facts;
 
         if self.project_root.is_none() {
             self.mark_tier0_complete();
@@ -93,9 +128,22 @@ impl BootstrapManager {
             return;
         }
 
+        if skip_tier0 {
+            self.mark_tier0_complete();
+        } else {
+            self.tier0_complete.store(false, Ordering::SeqCst);
+            let (lock, _) = &*self.tier0_notify;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        }
+
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.tier1_hot_complete.store(false, Ordering::SeqCst);
+        self.running.store(true, Ordering::SeqCst);
+
         let store = Arc::clone(&self.store);
         let project_root = self.project_root.clone();
         let running = Arc::clone(&self.running);
+        let cancelled = Arc::clone(&self.cancelled);
         let foreground_active = Arc::clone(&self.foreground_active);
         let tier0_complete = Arc::clone(&self.tier0_complete);
         let tier0_notify = Arc::clone(&self.tier0_notify);
@@ -106,6 +154,7 @@ impl BootstrapManager {
             let res = run_bootstrap(
                 store,
                 project_root,
+                skip_tier0,
                 &running,
                 &foreground_active,
                 &tier0_complete,
@@ -115,9 +164,18 @@ impl BootstrapManager {
             );
             if let Err(e) = res {
                 tracing::error!(?e, "bootstrap background thread failed");
+                // Unblock waiters on hard error too.
+                signal_tier0_ready(&tier0_complete, &tier0_notify);
+            } else if cancelled.load(Ordering::Acquire) || !running.load(Ordering::Acquire) {
+                // Cancelled mid-Tier 0: wake waiters without falsely marking
+                // Tier 0 complete so a follow-up restart knows Tier 0 was partial.
+                let (lock, cvar) = &*tier0_notify;
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                cvar.notify_all();
+            } else {
+                signal_tier0_ready(&tier0_complete, &tier0_notify);
             }
-            // Ensure waiters never deadlock even on cancellation/error.
-            signal_tier0_ready(&tier0_complete, &tier0_notify);
+            running.store(false, Ordering::SeqCst);
         });
 
         self.handle = Some(handle);
@@ -132,27 +190,36 @@ impl BootstrapManager {
         self.tier0_complete.load(Ordering::Acquire)
     }
 
-    /// Block on Condvar until Tier 0 is complete.
+    /// Block on Condvar until Tier 0 is complete (or cancelled).
     pub fn ensure_minimum_ready(&self) {
-        if self.tier0_complete.load(Ordering::Acquire) {
+        if self.tier0_complete.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire) {
             return;
         }
         let (lock, cvar) = &*self.tier0_notify;
         let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !*ready && !self.tier0_complete.load(Ordering::Acquire) {
+        while !*ready
+            && !self.tier0_complete.load(Ordering::Acquire)
+            && !self.cancelled.load(Ordering::Acquire)
+        {
             ready = cvar.wait(ready).unwrap_or_else(|e| e.into_inner());
         }
     }
 
-    /// Block on Condvar until Tier 0 is complete or `timeout` elapses.
+    /// Block on Condvar until Tier 0 is complete (or cancelled) or `timeout` elapses.
     pub fn wait_minimum_ready(&self, timeout: Duration) -> bool {
         if self.tier0_complete.load(Ordering::Acquire) {
             return true;
+        }
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
         }
         let deadline = Instant::now() + timeout;
         let (lock, cvar) = &*self.tier0_notify;
         let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
         while !*ready && !self.tier0_complete.load(Ordering::Acquire) {
+            if self.cancelled.load(Ordering::Acquire) {
+                return false;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return false;
@@ -190,6 +257,20 @@ impl BootstrapManager {
 
     /// Cancel background work. Thread finishes its current batch and exits.
     pub fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
+        let (lock, cvar) = &*self.tier0_notify;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cvar.notify_all();
+    }
+
+    /// Cancel and synchronously join any running bootstrap background thread so
+    /// no concurrent inventory/bloom writes can race with delta refresh.
+    pub fn stop_and_join(&mut self) {
+        self.cancel();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
         self.running.store(false, Ordering::SeqCst);
     }
 }
@@ -215,6 +296,7 @@ fn signal_tier0_ready(tier0_complete: &AtomicBool, notify: &(Mutex<bool>, Condva
 fn run_bootstrap(
     store: Arc<Store>,
     project_root: Option<PathBuf>,
+    skip_tier0: bool,
     running: &AtomicBool,
     foreground_active: &AtomicBool,
     tier0_complete: &AtomicBool,
@@ -229,11 +311,16 @@ fn run_bootstrap(
     };
 
     // ── Tier 0: parallel file discovery + batched single-tx file_inventory ──
-    if !running.load(Ordering::SeqCst) {
-        return Ok(());
+    if !skip_tier0 {
+        if !running.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        bootstrap_tier0(&store, root, running)?;
+        if !running.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        signal_tier0_ready(tier0_complete, tier0_notify);
     }
-    bootstrap_tier0(&store, root, running)?;
-    signal_tier0_ready(tier0_complete, tier0_notify);
 
     // ── Tier 1: low-priority preemptible batch TokenBloom population ────────
     if !running.load(Ordering::SeqCst) {
@@ -326,16 +413,27 @@ pub(crate) fn bootstrap_tier1_blooms(
                 if (*size).max(0) as u64 > MAX_BLOOM_FILE_BYTES {
                     return None;
                 }
-                let raw = fs::read(root.join(rel_path)).ok()?;
-                if raw.len() as u64 > MAX_BLOOM_FILE_BYTES {
+                let full_path = root.join(rel_path);
+                let meta = fs::metadata(&full_path).ok()?;
+                let disk_mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or_default();
+                if !meta.is_file() || meta.len() as i64 != *size || disk_mtime != *mtime {
                     return None;
                 }
-                let bloom = TokenBloom::from_source_bytes(&raw);
+                let raw = fs::read(&full_path).ok()?;
+                if raw.len() as u64 > MAX_BLOOM_FILE_BYTES || raw.len() as i64 != *size {
+                    return None;
+                }
+                let bloom_bytes = TokenBloom::from_source_bytes(&raw).to_bytes();
                 Some(TokenBloomUpdate {
                     file_id: *file_id,
                     mtime: *mtime,
                     size: *size,
-                    bloom: bloom.to_bytes(),
+                    bloom: bloom_bytes,
                 })
             })
             .collect();

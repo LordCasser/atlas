@@ -150,10 +150,16 @@ atlas index --analysis full
 
 ### Client configuration
 
-Atlas MCP uses the client's current working directory. Configure the MCP server
-without a project path, and start the client from the repository you want Atlas
-to inspect. You can also switch projects at runtime with the `project` MCP tool
-using `action: "open"`.
+Atlas MCP starts unopened and supports both single-project and multi-project
+workflows in one server process. Call `project(action="open", project_path=...)`
+to open one or more repositories (up to `--max-open-projects`, default `4`),
+route requests with optional `project_path` on any of the 15 tools, refresh
+known edits incrementally with `project(action="refresh", changed_paths=[...])`,
+and release slots synchronously with `project(action="close")`. Optional CLI
+flags tune concurrency, SQLite cache/mmap budgets, idle snapshot eviction, and
+cross-worktree `FileFacts` CAS sharing (`--max-open-projects`,
+`--max-concurrent-calls`, `--sqlite-cache-mb`, `--sqlite-mmap-mb`,
+`--idle-snapshot-evict-secs`, `--cas-dir`, `--cas-max-mb`).
 
 Config files by client:
 
@@ -237,7 +243,7 @@ Primary required arguments:
 
 | Tool | Required arguments |
 | --- | --- |
-| `project` | none; `project_path` is required when `action="open"` |
+| `project` | none; `project_path` is required when `action="open"`, and `changed_paths` is required when `action="refresh"` |
 | `search` | `query`, `scope` |
 | `symbol` | `symbol` |
 | `calls` | `symbol` |
@@ -253,9 +259,12 @@ Primary required arguments:
 | `tasks` | none |
 | `resume_query` | `query_id` |
 
-> `project(action="open")` supports switching the active project at runtime.
-> It opens the persistent `project/.atlas/atlas.db`; `project` activates a
-> project but never scans or indexes the whole tree.
+> `project(action="open")` opens persistent `project/.atlas/atlas.db` slots
+> without whole-tree scanning or indexing (pass `activate: false` to open a
+> secondary worktree without changing the default project). All 15 tools accept
+> optional `project_path` for per-request routing; `project(action="list")`,
+> `project(action="refresh", changed_paths=[...])`, and `project(action="close")`
+> manage multi-project slots online.
 
 Trace tools return the `TraceQueryResponse<T>` envelope documented in [`docs/trace-contract.md`](docs/trace-contract.md): `ok`, `kind`, `capability`, `partial_result`, `diagnostics`, and `result`.
 

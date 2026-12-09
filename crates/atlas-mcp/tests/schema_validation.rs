@@ -42,7 +42,7 @@ fn v1_tool_argument_shapes_are_frozen() {
     let expected = [
         (
             "branch_diff",
-            ["include_roots", "symbol"].as_slice(),
+            ["include_roots", "project_path", "symbol"].as_slice(),
             ["symbol"].as_slice(),
         ),
         (
@@ -53,6 +53,7 @@ fn v1_tool_argument_shapes_are_frozen() {
                 "edge_kinds",
                 "include_roots",
                 "limit",
+                "project_path",
                 "symbol",
             ]
             .as_slice(),
@@ -66,6 +67,7 @@ fn v1_tool_argument_shapes_are_frozen() {
                 "limit",
                 "min_confidence",
                 "pattern",
+                "project_path",
                 "rule_id",
                 "rule_kind",
                 "source",
@@ -81,6 +83,7 @@ fn v1_tool_argument_shapes_are_frozen() {
                 "include_recommendations",
                 "include_roots",
                 "peer_limit",
+                "project_path",
                 "relation_limit",
                 "scope",
                 "source_lines",
@@ -92,7 +95,14 @@ fn v1_tool_argument_shapes_are_frozen() {
         ),
         (
             "file_dependencies",
-            ["analysis", "direction", "file_path", "limit"].as_slice(),
+            [
+                "analysis",
+                "direction",
+                "file_path",
+                "limit",
+                "project_path",
+            ]
+            .as_slice(),
             ["file_path"].as_slice(),
         ),
         (
@@ -103,6 +113,7 @@ fn v1_tool_argument_shapes_are_frozen() {
                 "confidence",
                 "field_qname",
                 "limit",
+                "project_path",
                 "target_qname",
             ]
             .as_slice(),
@@ -110,12 +121,12 @@ fn v1_tool_argument_shapes_are_frozen() {
         ),
         (
             "impact",
-            ["depth", "direction", "semantic", "symbol"].as_slice(),
+            ["depth", "direction", "project_path", "semantic", "symbol"].as_slice(),
             ["symbol"].as_slice(),
         ),
         (
             "lifecycle",
-            ["field", "include_roots", "symbol"].as_slice(),
+            ["field", "include_roots", "project_path", "symbol"].as_slice(),
             ["symbol", "field"].as_slice(),
         ),
         (
@@ -128,6 +139,7 @@ fn v1_tool_argument_shapes_are_frozen() {
                 "include_roots",
                 "max_depth",
                 "prefer_production",
+                "project_path",
                 "to",
             ]
             .as_slice(),
@@ -137,6 +149,9 @@ fn v1_tool_argument_shapes_are_frozen() {
             "project",
             [
                 "action",
+                "activate",
+                "changed_paths",
+                "drain_timeout_ms",
                 "language",
                 "limit",
                 "path_prefix",
@@ -148,12 +163,20 @@ fn v1_tool_argument_shapes_are_frozen() {
         ),
         (
             "resume_query",
-            ["query_id"].as_slice(),
+            ["project_path", "query_id"].as_slice(),
             ["query_id"].as_slice(),
         ),
         (
             "search",
-            ["include_roots", "kind", "limit", "query", "scope"].as_slice(),
+            [
+                "include_roots",
+                "kind",
+                "limit",
+                "project_path",
+                "query",
+                "scope",
+            ]
+            .as_slice(),
             ["query", "scope"].as_slice(),
         ),
         (
@@ -166,13 +189,18 @@ fn v1_tool_argument_shapes_are_frozen() {
                 "include_roots",
                 "limit",
                 "line",
+                "project_path",
                 "symbol",
                 "view",
             ]
             .as_slice(),
             ["symbol"].as_slice(),
         ),
-        ("tasks", ["query_id"].as_slice(), [].as_slice()),
+        (
+            "tasks",
+            ["project_path", "query_id"].as_slice(),
+            [].as_slice(),
+        ),
         (
             "trace",
             [
@@ -184,6 +212,7 @@ fn v1_tool_argument_shapes_are_frozen() {
                 "kind",
                 "line",
                 "max_depth",
+                "project_path",
                 "symbol",
                 "to",
             ]

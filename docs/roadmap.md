@@ -3,18 +3,18 @@
 Tracks **goals and remaining work**. Landed capabilities are stated in the present tense.  
 Version-to-version changes belong only in [`CHANGELOG.md`](../CHANGELOG.md).
 
-## 1. Current baseline for Atlas 1.7.2
+## 1. Current baseline for Atlas 1.8.0
 
-Workspace version **1.7.2** uses SQLite Schema V6 and retains the 15-tool MCP
+Workspace version **1.8.0** uses SQLite Schema V6 and retains the 15-tool MCP
 surface. Release changes and index rebuild instructions are recorded in
-[`CHANGELOG.md` §1.7.2](../CHANGELOG.md#172---2026-11-29).
+[`CHANGELOG.md` §1.8.0](../CHANGELOG.md#180---2026-12-09).
 
 Tag **`v1.5.5`** and earlier remain sealed. The CFG v3 milestone (structured
 control-transfer/exception/resource facts, Schema V3 persistence, aligned
 Focus/Index/MCP consumers, cross-language real-project regression coverage)
 shipped in 1.6.0; see `CHANGELOG.md` §1.6.0.
 
-Goal: keep the Atlas 1.7.x CLI/TUI/MCP contract stable while advancing only
+Goal: keep the Atlas 1.8.x CLI/TUI/MCP contract stable while advancing only
 evidence-backed language precision and explicitly versioned persisted semantics.
 
 ### 1.1 Packaging and installation
@@ -60,6 +60,21 @@ evidence-backed language precision and explicitly versioned persisted semantics.
   `ToolRouter::call_tool()` returns one complete JSON content block and never
   byte-slices a serialized response; oversized-response regression coverage
   parses the result and verifies the truncation fields.
+- Single-process multi-project MCP slots, cross-worktree `FileFacts` CAS cache,
+  and incremental `project(action="refresh")`. ✅ Done: `ProjectRegistry` manages
+  bounded concurrent project slots (`--max-open-projects`, `--max-concurrent-calls`,
+  `--sqlite-cache-mb`, `--sqlite-mmap-mb`, `--idle-snapshot-evict-secs`) with
+  per-request `project_path` routing across all 15 frozen tools, dual
+  business/control gates (`blocking_gate` + `control_gate`), transactional LRU
+  eviction, synchronous `project(action="close")` drain, idle snapshot soft-eviction,
+  and machine-readable errors (`project_not_open`, `project_slots_busy`,
+  `project_busy`, `project_mismatch`). Optional disk `CasCache` (`--cas-dir`,
+  `--cas-max-mb`) shares atomic sharded `FileFacts` across linked worktrees with
+  fail-open corruption handling; `project(action="refresh", changed_paths=[...])`
+  executes single-transaction FK-safe delta invalidation and Focus background
+  quiescing. `PostExtractPolicy` (`None` / `LinuxKernel`) and
+  `extract_file_with_policy` decouple Linux-specific post-extract hooks for future
+  non-Linux/Corpus consumers.
 
 ### 1.4 CLI and database release gates
 
@@ -77,7 +92,7 @@ evidence-backed language precision and explicitly versioned persisted semantics.
   rebuild guidance and `.atlas/atlas.db` cleanup instructions for incompatible
   development databases.
 - Keep MCP and trace JSON output stable for scripted/agent use; CLI stdout JSON
-  is not part of the current 1.7.x command surface. ✅ Done: engine trace
+  is not part of the current 1.8.x command surface. ✅ Done: engine trace
   envelope tests lock the serialized V1 fields, MCP schema validation freezes
   tool argument shapes, and `handler_regression` covers the `trace` tool through
   `ToolRouter::call_tool()` including `query_id`/`analysis` and retired-field
@@ -1019,10 +1034,10 @@ irrefutability 的编译器验证仍保守。当前 `FeatureOverride`
   和语言 policy 收回 per-language frontend CFG slot，共享核只保留图不变式；
   不新建 Function IR。该迁移必须以 14 语言 golden + persisted + Focus/Index
   parity 为前置，不做无验证的机械拆文件。
-- **Linux post-extract 是项目语义，不是 C grammar**：当前它在唯一 extraction
-  入口中统一运行，已消除 Index/Focus 漂移；但未来 Corpus 支持非 Linux C
-  family 前，必须把 project-semantic augmentation 变为显式 caller policy/profile，
-  不得把 Linux 规则偷渡成通用 blob extraction 语义。
+- **Linux post-extract 是项目语义，不是 C grammar**：✅ 已落地显式 `PostExtractPolicy`
+  （`None` / `LinuxKernel`）与 `extract_file_with_policy`（并在 `atlas-engine` facade 导出），
+  现有 `extract_file_with_mode` 默认保持 `LinuxKernel` 语义向后兼容，未来 Corpus 等
+  非 Linux C/C++ 消费者可直接传 `PostExtractPolicy::None`。
 - **Incremental sync 的正确性基线是 O(project files) hash scan**：这比相对 HEAD 的
   `git status` 更准确，能识别 clean checkout/pull/commit 后 DB 与磁盘不同。若实测证明
   成为瓶颈，只能引入可校验 inventory/mtime 快路径，最终仍以 raw content hash

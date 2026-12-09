@@ -724,6 +724,64 @@ impl FocusRuntime {
         &self.materialize
     }
 
+    /// Lock-free handle to queued + in-flight background Focus jobs (for MCP
+    /// ProjectRegistry LRU ranking without touching SQLite or mutexes).
+    pub fn active_background_jobs_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_background_jobs_counter()
+    }
+
+    /// Stop and join all background threads (`BootstrapManager` + `FocusScheduler`),
+    /// wipe all 5 in-memory Focus caches (including `ClosureEngine` / `ImportResolver`),
+    /// run `refresh_fn` while zero background threads can touch SQLite, then restart
+    /// Tier 1 bloom population if unbloomed inventory rows exist.
+    pub fn run_delta_refresh<T, F>(&mut self, changed_file_ids: &[FileId], refresh_fn: F) -> T
+    where
+        F: FnOnce() -> T,
+    {
+        let _fg_guard = self.coordinator.enter_foreground_owned();
+        let tier0_was_complete = self.bootstrap.is_tier0_complete();
+
+        // 1. Signal both background workers in parallel, then synchronously join.
+        self.bootstrap.cancel();
+        if let Ok(s) = self.scheduler.lock() {
+            s.stop_background();
+        }
+        self.bootstrap.stop_and_join();
+        if let Some(handle) = self.bg_handle.take() {
+            let _ = handle.join();
+        }
+
+        // 2. Clear all in-memory Focus / scheduler / ImportResolver / tracker state.
+        if let Ok(mut s) = self.scheduler.lock() {
+            s.reset_after_stop();
+        }
+        self.closure_engine = None;
+        self.hot_regions.regions.clear();
+        self.file_focus_jobs.clear();
+        self.warmed_investigation_files.clear();
+        self.job_tracker.clear();
+        if changed_file_ids.is_empty() {
+            self.materialize.structural().clear_verified_type_ranges();
+        } else {
+            self.materialize
+                .structural()
+                .invalidate_verified_type_ranges(changed_file_ids);
+        }
+        self.started.store(false, Ordering::SeqCst);
+
+        // 3. Execute DB delta refresh with zero concurrent background writers.
+        let outcome = refresh_fn();
+
+        // 4. Restart Tier 0 (if interrupted before finishing) or Tier 1 bloom filling
+        // if deferred unbloomed rows remain.
+        self.bootstrap.start_after_refresh(tier0_was_complete);
+
+        outcome
+    }
+
     // ── Index mode detection ─────────────────────────────────────────────
 
     /// Detect whether a CLI-finalized whole-project cache satisfies `need`, or
@@ -1621,16 +1679,16 @@ fn map_coverage_source_to_tier(source: &str) -> String {
 
 impl Drop for FocusRuntime {
     fn drop(&mut self) {
-        // Signal the background worker to stop.
-        // Use a best-effort lock — if the lock is poisoned, the process is
-        // already in a bad state and we should not panic during drop.
+        // Signal BOTH background workers in parallel before joining so teardown
+        // latency is max(bootstrap, scheduler) instead of their sum.
+        self.bootstrap.cancel();
         if let Ok(s) = self.scheduler.lock() {
             s.stop_background();
         }
-        // Join the background thread if we have a handle.
         if let Some(handle) = self.bg_handle.take() {
             let _ = handle.join();
         }
+        self.bootstrap.stop_and_join();
     }
 }
 

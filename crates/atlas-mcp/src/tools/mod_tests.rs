@@ -2578,7 +2578,7 @@ fn resume_router_reuses_focus_result_without_preparing_new_work() {
         coverage_counts: None,
         job_tracker: Some(Arc::clone(&tracker)),
     };
-    let replay = ToolRouter::for_resume(router.project(), Some(expected.clone()));
+    let replay = router.for_resume(Some(expected.clone()));
     let intent = atlas_engine::QueryIntent::Calls {
         symbol_name: "target".into(),
         file_id: None,
@@ -2632,7 +2632,7 @@ fn resume_router_reprepares_after_raw_extraction_job_finishes() {
         coverage_counts: None,
         job_tracker: None,
     };
-    let replay = ToolRouter::for_resume(router.project(), Some(stale));
+    let replay = router.for_resume(Some(stale));
     let intent = atlas_engine::QueryIntent::Calls {
         symbol_name: "main".into(),
         file_id: Some(file_id),

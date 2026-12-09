@@ -10,6 +10,7 @@ pub(crate) mod store_writers;
 
 pub use readers::{CallGraphReader, DataflowReader, FileReader, SymbolReader, TraceStore};
 pub use schema::{CURRENT_SCHEMA_VERSION, SCHEMA_DDL};
+pub use store::delta_refresh::{DeltaRefreshOutcome, DeltaRefreshUpsert};
 pub use store::domain_rules::DomainRuleRow;
 pub use store::extraction_jobs::{ClaimResult, ExtractionJob};
 pub use store::file_inventory::{
@@ -18,7 +19,7 @@ pub use store::file_inventory::{
 pub use store::{CppCallRegions, CppTypeLookupReadWork, CppTypeLookupSelection};
 pub use store::{
     ExclusiveLockHeld, KEY_GRAPH_GENERATION, KEY_RESOLUTION_CONFIG_HASH, KEY_RESOLUTION_GENERATION,
-    PipelineGrade,
+    PipelineGrade, StoreOpenOptions,
 };
 pub use store::{FullRebuildGuard, SqliteCacheStats, Store, StoreStats, WalCheckpointStats};
 pub use store_writers::DbWriteTiming;

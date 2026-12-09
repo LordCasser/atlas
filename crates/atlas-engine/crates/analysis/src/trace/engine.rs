@@ -162,6 +162,12 @@ impl TraceEngine {
         }
     }
 
+    /// Clear cached decoded source files (e.g. after delta refresh or idle eviction)
+    /// so trace snippets always reflect current on-disk file content.
+    pub fn clear_file_cache(&self) {
+        self.file_cache.borrow_mut().clear();
+    }
+
     /// Restrict a return/output node only in the specified invocation. The
     /// caller must establish the conflicting return condition and preserve its
     /// evidence. Use a fresh engine for a different selection/condition scope;

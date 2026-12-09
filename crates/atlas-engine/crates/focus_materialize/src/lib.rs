@@ -130,6 +130,26 @@ impl LazyDataflowService {
         max_depth: usize,
         trigger_query: Option<&str>,
     ) -> Result<LazyWindow> {
+        self.ensure_for_position_with_depth_and_cancel(
+            file_id,
+            line,
+            column,
+            max_depth,
+            trigger_query,
+            &(),
+        )
+    }
+
+    /// Plan and ensure a position-centered window with cooperative cancellation.
+    pub fn ensure_for_position_with_depth_and_cancel(
+        &self,
+        file_id: &FileId,
+        line: u32,
+        column: u32,
+        max_depth: usize,
+        trigger_query: Option<&str>,
+        cancel: &dyn extraction::CancelCheck,
+    ) -> Result<LazyWindow> {
         let window = planner::LazyDataflowPlanner::plan_for_position_with_depth(
             &self.store,
             file_id,
@@ -137,7 +157,7 @@ impl LazyDataflowService {
             column,
             max_depth,
         )?;
-        self.ensure_window(window, trigger_query)
+        self.ensure_window_with_cancel(window, trigger_query, cancel)
     }
 
     /// Plan a window for a known symbol and ensure all units have dataflow.
@@ -160,25 +180,38 @@ impl LazyDataflowService {
         max_depth: usize,
         trigger_query: Option<&str>,
     ) -> Result<LazyWindow> {
+        self.ensure_for_function_with_depth_and_cancel(symbol_id, max_depth, trigger_query, &())
+    }
+
+    /// Plan and ensure a callable-centered window with cooperative cancellation.
+    pub fn ensure_for_function_with_depth_and_cancel(
+        &self,
+        symbol_id: &SymbolId,
+        max_depth: usize,
+        trigger_query: Option<&str>,
+        cancel: &dyn extraction::CancelCheck,
+    ) -> Result<LazyWindow> {
         let window = planner::LazyDataflowPlanner::plan_for_function_with_depth(
             &self.store,
             symbol_id,
             max_depth,
         )?;
-        self.ensure_window(window, trigger_query)
+        self.ensure_window_with_cancel(window, trigger_query, cancel)
     }
 
     /// Shared post-plan logic: load, compute precision tier & capability mask.
-    fn ensure_window(
+    fn ensure_window_with_cancel(
         &self,
         mut window: LazyWindow,
         trigger_query: Option<&str>,
+        cancel: &dyn extraction::CancelCheck,
     ) -> Result<LazyWindow> {
-        let result = loader::LazyDataflowLoader::ensure(
+        let result = loader::LazyDataflowLoader::ensure_with_cancel(
             &self.store,
             &window,
             self.project_root.as_deref(),
             trigger_query,
+            cancel,
         );
 
         // Handle stale structural index with self-healing retry
@@ -198,11 +231,12 @@ impl LazyDataflowService {
                                 "self-heal rebuild succeeded; retrying dataflow"
                             );
                             // Retry exactly ONCE
-                            loader::LazyDataflowLoader::ensure(
+                            loader::LazyDataflowLoader::ensure_with_cancel(
                                 &self.store,
                                 &window,
                                 self.project_root.as_deref(),
                                 trigger_query,
+                                cancel,
                             )?
                         }
                         Err(rebuild_err) => {

@@ -31,7 +31,9 @@ use crate::tools::runtime::graph_runtime::EdgeProvenance;
 use symbol_selector::ScoredCandidate;
 
 use crate::tools::active_project::ActiveProject;
-use crate::tools::project_slot::ProjectSlot;
+use crate::tools::project_slot::{
+    McpServerConfig, ProjectLease, ProjectRegistry, ProjectSlot, explicit_project_path,
+};
 use crate::tools::tool_contract::{ToolContract, contract_for};
 
 /// Progress report tuple: (progress, total, message)
@@ -273,9 +275,15 @@ pub struct ToolRouter {
     replay_focus_result: Option<atlas_engine::focus::runtime::FocusResult>,
 }
 
-/// Query replay bound to one immutable active-project identity.
+/// Weak query replay binding to one immutable active-project identity.
+///
+/// Holds only `(registry, project_root, Weak<ActiveProject>)` — NEVER a
+/// `ProjectLease` or strong `Arc<ActiveProject>` — so MCP query tasks do not
+/// block `project(action="close")` while sleeping or awaiting MRTR input.
 pub(crate) struct PinnedQueryReplay {
-    pub(crate) router: ToolRouter,
+    pub(crate) registry: Option<ProjectRegistry>,
+    pub(crate) project_root: std::path::PathBuf,
+    pub(crate) project_weak: std::sync::Weak<ActiveProject>,
     pub(crate) tool_name: String,
     pub(crate) tool_args: serde_json::Value,
 }
@@ -306,10 +314,21 @@ impl ToolRouter {
     /// Create a router without building the graph (fast startup).
     /// Graph is built lazily on the first request via `ensure_graph_initialized`.
     pub fn new_empty(store: Arc<Store>, project_root: std::path::PathBuf) -> Self {
-        let active =
-            ActiveProject::new(store, project_root).expect("Failed to construct ActiveProject");
+        Self::new_empty_with_config(store, project_root, McpServerConfig::default())
+    }
+
+    /// Create a router with an initial project and explicit multi-project server config.
+    pub fn new_empty_with_config(
+        store: Arc<Store>,
+        project_root: std::path::PathBuf,
+        config: McpServerConfig,
+    ) -> Self {
+        let config = config.normalized();
+        let cas_cache = ProjectRegistry::open_cas_cache(&config);
+        let active = ActiveProject::new_with_cas(store, project_root, cas_cache.clone())
+            .expect("Failed to construct ActiveProject");
         Self {
-            project: ProjectSlot::new(Some(active)), // already Arc<ActiveProject>
+            project: ProjectSlot::new_with_config_and_cas(config, cas_cache, Some(active)),
             tools: tool_schemas::make_all_tools(),
             replay_focus_result: None,
         }
@@ -320,65 +339,271 @@ impl ToolRouter {
     /// This is the normal stdio MCP startup path. Clients must call
     /// `project(action="open")` before using project-scoped tools.
     pub fn new_unopened() -> Self {
+        Self::new_unopened_with_config(McpServerConfig::default())
+    }
+
+    /// Create an unopened router with explicit multi-project server config.
+    pub fn new_unopened_with_config(config: McpServerConfig) -> Self {
         Self {
-            project: ProjectSlot::new(None),
+            project: ProjectSlot::new_with_config(config, None),
             tools: tool_schemas::make_all_tools(),
             replay_focus_result: None,
         }
     }
 
-    fn for_resume(
-        project: Arc<ActiveProject>,
-        focus_result: Option<atlas_engine::focus::runtime::FocusResult>,
-    ) -> Self {
+    pub(crate) fn from_lease(lease: ProjectLease, registry: Option<ProjectRegistry>) -> Self {
         Self {
-            project: ProjectSlot::new(Some(project)),
-            tools: Vec::new(),
-            replay_focus_result: focus_result,
-        }
-    }
-
-    /// Capture the current project identity for one task-eligible tool call.
-    ///
-    /// Project replacement may run concurrently with ordinary tool calls. The
-    /// returned router owns the `Arc<ActiveProject>` observed at this
-    /// linearization point, so the initial call, snapshot write, and task
-    /// preparation cannot drift to a later project. An unopened or poisoned
-    /// slot is captured as unopened rather than observing a subsequent open.
-    pub(crate) fn pin_project_scope(&self) -> Self {
-        Self {
-            project: ProjectSlot::new(self.project.get().ok()),
+            project: ProjectSlot::from_lease(lease, registry),
             tools: Vec::new(),
             replay_focus_result: None,
         }
     }
 
-    /// Capture one active project and its display root at the same linearization point.
-    ///
-    /// Destructive MRTR confirmation stores this router until the response arrives,
-    /// so a concurrent project switch cannot move the eventual mutation to another
-    /// database while the message still names the original project.
-    pub(crate) fn pin_active_project_scope(&self) -> Option<(Self, std::path::PathBuf)> {
-        let project = self.project.get().ok()?;
-        let root = project.root.clone();
-        Some((
-            Self {
-                project: ProjectSlot::new(Some(project)),
+    fn for_resume(&self, focus_result: Option<atlas_engine::focus::runtime::FocusResult>) -> Self {
+        match &self.project {
+            ProjectSlot::Pinned { lease, registry } => Self {
+                project: ProjectSlot::from_shared_lease(Arc::clone(lease), registry.clone()),
                 tools: Vec::new(),
-                replay_focus_result: None,
+                replay_focus_result: focus_result,
             },
-            root,
-        ))
+            ProjectSlot::Registry(reg) => {
+                let lease = reg
+                    .acquire_default_lease()
+                    .expect("handle_resume_query requires an active project");
+                Self {
+                    project: ProjectSlot::from_lease(lease, Some(reg.clone())),
+                    tools: Vec::new(),
+                    replay_focus_result: focus_result,
+                }
+            }
+            #[cfg(test)]
+            ProjectSlot::Unopened => Self {
+                project: ProjectSlot::unopened_pinned(),
+                tools: Vec::new(),
+                replay_focus_result: focus_result,
+            },
+        }
     }
 
-    /// Bind future query replay to the project that currently owns `query_id`.
+    /// Capture the current default project identity for one task-eligible tool call.
+    #[cfg(test)]
+    pub(crate) fn pin_project_scope(&self) -> Self {
+        self.pin_project_scope_for_args(&Value::Null)
+            .unwrap_or_else(|_| Self {
+                project: ProjectSlot::unopened_pinned(),
+                tools: Vec::new(),
+                replay_focus_result: None,
+            })
+    }
+
+    /// Capture the target project identity resolved from `args.project_path` (or
+    /// default active project) as an RAII [`ProjectLease`] pinned router.
+    #[cfg(test)]
+    pub(crate) fn pin_project_scope_for_args(
+        &self,
+        args: &Value,
+    ) -> Result<Self, crate::tools::project_slot::SlotError> {
+        match &self.project {
+            ProjectSlot::Registry(reg) => {
+                let lease = reg.acquire_lease_for_args(args)?;
+                Ok(Self::from_lease(lease, Some(reg.clone())))
+            }
+            ProjectSlot::Pinned { lease, registry } => Ok(Self {
+                project: ProjectSlot::from_shared_lease(Arc::clone(lease), registry.clone()),
+                tools: Vec::new(),
+                replay_focus_result: None,
+            }),
+            #[cfg(test)]
+            ProjectSlot::Unopened => Err(crate::tools::project_slot::SlotError::NotOpen {
+                project_path: explicit_project_path(args).map(str::to_string),
+                message: "No active project. Call project(action=\"open\") first.".to_string(),
+            }),
+        }
+    }
+
+    /// Capture the target project identity for a tool call (handling
+    /// `resume_query` and `tasks(query_id=...)` owner routing) as an RAII
+    /// [`ProjectLease`] pinned router.
+    pub(crate) fn pin_project_scope_for_tool(
+        &self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<Self, crate::tools::project_slot::SlotError> {
+        match &self.project {
+            ProjectSlot::Registry(reg) => {
+                let lease = if matches!(tool_name, "resume_query" | "tasks") {
+                    let qid = get_str(args, "query_id");
+                    if qid.is_empty() {
+                        reg.acquire_lease_for_args(args)?
+                    } else {
+                        reg.acquire_lease_for_resume(qid, explicit_project_path(args))?
+                    }
+                } else {
+                    reg.acquire_lease_for_args(args)?
+                };
+                Ok(Self::from_lease(lease, Some(reg.clone())))
+            }
+            ProjectSlot::Pinned { lease, registry } => Ok(Self {
+                project: ProjectSlot::from_shared_lease(Arc::clone(lease), registry.clone()),
+                tools: Vec::new(),
+                replay_focus_result: None,
+            }),
+            #[cfg(test)]
+            ProjectSlot::Unopened => Err(crate::tools::project_slot::SlotError::NotOpen {
+                project_path: explicit_project_path(args).map(str::to_string),
+                message: "No active project. Call project(action=\"open\") first.".to_string(),
+            }),
+        }
+    }
+
+    /// Pure-memory weak peek for an open project targeted by `args` so a
+    /// pending MRTR confirmation never takes a lease or blocks `close`, while
+    /// still binding the eventual mutation to the exact `ActiveProject` instance.
+    pub(crate) fn pin_overlay_delete_target(
+        &self,
+        args: &Value,
+    ) -> Option<(std::path::PathBuf, std::sync::Weak<ActiveProject>)> {
+        match &self.project {
+            ProjectSlot::Registry(reg) => reg.peek_weak_for_args(args),
+            ProjectSlot::Pinned { lease, .. } => {
+                let proj = lease.project();
+                Some((proj.root.clone(), Arc::downgrade(proj)))
+            }
+            #[cfg(test)]
+            ProjectSlot::Unopened => None,
+        }
+    }
+
+    /// Re-acquire a leased router for a previously pinned overlay delete target,
+    /// succeeding only if that exact `ActiveProject` instance is still open.
     ///
-    /// The active project slot may be replaced while an MCP task is running. A
-    /// pinned replay keeps the original `ActiveProject` alive and captures the
-    /// snapshot's tool identity and arguments in the same lookup, preventing a
-    /// task from resolving the query against a later project.
+    /// Preserves `SlotError::Busy` vs `SlotError::NotOpen` so transient
+    /// refresh/close states surface retryable `project_busy` instead of claiming
+    /// the project is no longer open.
+    ///
+    /// MUST ONLY be called inside `spawn_blocking` after acquiring the gate permit.
+    pub(crate) fn redeem_overlay_delete_target(
+        &self,
+        root: &Path,
+        weak: &std::sync::Weak<ActiveProject>,
+    ) -> Result<Self, crate::tools::project_slot::SlotError> {
+        match &self.project {
+            ProjectSlot::Registry(reg) => {
+                let lease = reg.acquire_lease_for_weak_project(root, weak)?;
+                Ok(Self::from_lease(lease, Some(reg.clone())))
+            }
+            ProjectSlot::Pinned { lease, registry } => {
+                if !std::ptr::eq(weak.as_ptr(), Arc::as_ptr(lease.project())) {
+                    return Err(crate::tools::project_slot::SlotError::NotOpen {
+                        project_path: Some(root.display().to_string()),
+                        message: format!(
+                            "Project '{}' was closed and reopened since this request started.",
+                            root.display()
+                        ),
+                    });
+                }
+                Ok(Self {
+                    project: ProjectSlot::from_shared_lease(Arc::clone(lease), registry.clone()),
+                    tools: Vec::new(),
+                    replay_focus_result: None,
+                })
+            }
+            #[cfg(test)]
+            ProjectSlot::Unopened => Err(crate::tools::project_slot::SlotError::NotOpen {
+                project_path: Some(root.display().to_string()),
+                message: format!("Project '{}' is no longer open.", root.display()),
+            }),
+        }
+    }
+
+    /// Execute one tool call for an MCP Query Task using a weak project binding,
+    /// acquiring a transient `ProjectLease` ONLY for the duration of this
+    /// synchronous step and verifying pointer identity under the registry lock.
+    ///
+    /// Also evaluates `extract_retry_query_id(&result)` while the transient
+    /// lease is STILL held so the caller never upgrades `Weak<ActiveProject>`
+    /// outside the lease on a Tokio worker thread.
+    pub(crate) fn call_tool_for_weak_replay(
+        registry: Option<&ProjectRegistry>,
+        root: &Path,
+        weak: &std::sync::Weak<ActiveProject>,
+        ctx: &ToolCallContext,
+        tool_name: &str,
+        args: &Value,
+        extract_retry_query_id: impl FnOnce(&CallToolResult) -> Option<String>,
+    ) -> (CallToolResult, bool) {
+        let Some(reg) = registry else {
+            return (
+                CallToolResult {
+                    content: vec![ContentBlock::text(
+                        crate::tools::project_slot::SlotError::NotOpen {
+                            project_path: Some(root.display().to_string()),
+                            message: format!("Project '{}' is no longer open.", root.display()),
+                        }
+                        .to_json_string(),
+                    )],
+                    is_error: Some(true),
+                },
+                false,
+            );
+        };
+        let lease = match reg.acquire_lease_for_weak_project(root, weak) {
+            Ok(lease) => lease,
+            Err(slot_err) => {
+                return (
+                    CallToolResult {
+                        content: vec![ContentBlock::text(slot_err.to_json_string())],
+                        is_error: Some(true),
+                    },
+                    false,
+                );
+            }
+        };
+        let scoped = Self::from_lease(lease, Some(reg.clone()));
+        let result = scoped.call_tool_pinned(ctx, tool_name, args);
+        let snapshot_bound = extract_retry_query_id(&result).is_some_and(|qid| {
+            scoped
+                .project()
+                .job_runtime
+                .query_snapshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&qid)
+                .is_some_and(|snap| snap.tool_name == tool_name)
+        });
+        (result, snapshot_bound)
+    }
+
+    /// Capture a weak replay binding for `query_id` without retaining a
+    /// `ProjectLease` or strong `Arc<ActiveProject>` across async waits.
     pub(crate) fn pin_query_replay(&self, query_id: &str) -> Option<PinnedQueryReplay> {
-        let project = self.project.get().ok()?;
+        let owned_lease: Option<ProjectLease>;
+        let (project, project_root, registry): (
+            &Arc<ActiveProject>,
+            std::path::PathBuf,
+            Option<ProjectRegistry>,
+        ) = match &self.project {
+            ProjectSlot::Registry(reg) => {
+                let lease = reg.acquire_lease_for_resume(query_id, None).ok()?;
+                let root = lease.root().to_path_buf();
+                owned_lease = Some(lease);
+                (
+                    owned_lease.as_ref().expect("lease just set").project(),
+                    root,
+                    Some(reg.clone()),
+                )
+            }
+            ProjectSlot::Pinned { lease, registry } => {
+                owned_lease = None;
+                (
+                    lease.project(),
+                    lease.root().to_path_buf(),
+                    registry.clone(),
+                )
+            }
+            #[cfg(test)]
+            ProjectSlot::Unopened => return None,
+        };
         let (tool_name, tool_args) = {
             let snapshots = project
                 .job_runtime
@@ -388,11 +613,27 @@ impl ToolRouter {
             let snapshot = snapshots.get(query_id)?;
             (snapshot.tool_name.clone(), snapshot.tool_args.clone())
         };
+        let project_weak = Arc::downgrade(project);
+        drop(owned_lease);
         Some(PinnedQueryReplay {
-            router: Self::for_resume(project, None),
+            registry,
+            project_root,
+            project_weak,
             tool_name,
             tool_args,
         })
+    }
+
+    /// Opportunistically evict idle in-memory snapshots across all open slots.
+    pub(crate) fn evict_idle_snapshots(&self) -> usize {
+        let Some(reg) = self.project.registry() else {
+            return 0;
+        };
+        let secs = reg.config().idle_snapshot_evict_secs;
+        if secs == 0 {
+            return 0;
+        }
+        reg.evict_idle_snapshots(Duration::from_secs(secs))
     }
 
     /// Access the active project as `Arc<ActiveProject>`. Panics if no project is active.
@@ -1010,6 +1251,8 @@ impl ToolRouter {
     /// This is the core mechanism for `atlas_open_project` and project switching.
     /// After activation, the next graph-backed tool call will lazily rebuild the
     /// snapshot from the new store.
+    /// Activate a project directly (test helper).
+    #[cfg(test)]
     pub(crate) fn activate_project(&self, project_root: std::path::PathBuf, store: Arc<Store>) {
         // ActiveProject::new injects FocusMaterialize into FocusRuntime at construction.
         self.project.replace(
@@ -1160,6 +1403,60 @@ impl ToolRouter {
     /// contract determines what resources are needed.  The MCP server layer
     /// ([`AtlasMcpService::call_tool`]) delegates entirely to this method.
     pub fn call_tool(
+        &self,
+        ctx: &ToolCallContext,
+        name: &str,
+        arguments: &Value,
+    ) -> CallToolResult {
+        // Registry-backed routers acquire a per-call RAII `ProjectLease` for
+        // non-`project` tools so concurrent calls on different `project_path`s
+        // run in complete isolation and `close` can synchronously drain them.
+        if let ProjectSlot::Registry(reg) = &self.project {
+            if name == "project" {
+                let (result, is_error) = self.handle_project(arguments);
+                return CallToolResult {
+                    content: vec![ContentBlock::text(result)],
+                    is_error: Some(is_error),
+                };
+            }
+            let lease_res = if name == "resume_query" {
+                let qid = get_str(arguments, "query_id");
+                if qid.is_empty() {
+                    return CallToolResult {
+                        content: vec![ContentBlock::text(
+                            serde_json::to_string(&json!({"error": "missing query_id"})).unwrap(),
+                        )],
+                        is_error: Some(true),
+                    };
+                }
+                reg.acquire_lease_for_resume(qid, explicit_project_path(arguments))
+            } else if name == "tasks" {
+                let qid = get_str(arguments, "query_id");
+                if qid.is_empty() {
+                    reg.acquire_lease_for_args(arguments)
+                } else {
+                    reg.acquire_lease_for_resume(qid, explicit_project_path(arguments))
+                }
+            } else {
+                reg.acquire_lease_for_args(arguments)
+            };
+            let lease = match lease_res {
+                Ok(lease) => lease,
+                Err(slot_err) => {
+                    return CallToolResult {
+                        content: vec![ContentBlock::text(slot_err.to_json_string())],
+                        is_error: Some(true),
+                    };
+                }
+            };
+            let scoped = ToolRouter::from_lease(lease, Some(reg.clone()));
+            return scoped.call_tool_pinned(ctx, name, arguments);
+        }
+
+        self.call_tool_pinned(ctx, name, arguments)
+    }
+
+    fn call_tool_pinned(
         &self,
         ctx: &ToolCallContext,
         name: &str,
@@ -1445,12 +1742,26 @@ impl ToolRouter {
         format!("q_{ts:x}_{rand:04x}")
     }
 
-    /// Store a query snapshot, pruning expired entries first.
-    ///
-    /// Recovers from a poisoned lock (e.g. after a panic in another handler)
-    /// rather than panicking — consistent with `AtlasMcpService::lock_router()`.
+    /// Store a query snapshot, pruning expired entries first, then register
+    /// ownership in `ProjectRegistry` AFTER releasing `query_snapshots` lock
+    /// (preserves strict lock ordering and avoids JSON re-parsing).
     pub(crate) fn store_snapshot(&self, snapshot: QuerySnapshot) {
+        let query_id = snapshot.query_id.clone();
         self.project().job_runtime.store_snapshot(snapshot);
+        match &self.project {
+            ProjectSlot::Pinned {
+                lease,
+                registry: Some(reg),
+            } => {
+                reg.register_query_owner(query_id, lease.root().to_path_buf());
+            }
+            ProjectSlot::Registry(reg) => {
+                if let Some(root) = reg.default_active_path() {
+                    reg.register_query_owner(query_id, root);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// True when a Focus-mode 1-hop `calls(outgoing|incoming)` request can read

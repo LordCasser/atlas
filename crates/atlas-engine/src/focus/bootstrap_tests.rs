@@ -338,3 +338,68 @@ fn test_bootstrap_tier1_yields_while_foreground_active() {
     assert!(wait_for(|| mgr.is_tier1_hot_complete(), 3000));
     assert_eq!(mgr.bloom_built_count(), 1);
 }
+
+#[test]
+fn test_bootstrap_start_after_refresh_backfills_missing_inventory_for_cli_indexed_db() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = temp.path().to_path_buf();
+    write_file(&root, "a.rs", "pub fn alpha() {}");
+    write_file(&root, "b.rs", "pub fn beta() {}");
+
+    // Simulate a CLI-indexed DB where `files` has rows (`count_files() == 1`)
+    // while `file_inventory` is completely empty (`file_inventory_count() == 0`).
+    let store = test_store();
+    store
+        .upsert_file(&types::FileInfo {
+            file_id: FileId::generate("a.rs"),
+            path: "a.rs".into(),
+            language: types::Language::Rust,
+            content_hash: "h_a".into(),
+            status: types::ParseStatus::Success,
+        })
+        .unwrap();
+    assert_eq!(store.count_files().unwrap(), 1);
+    assert_eq!(store.file_inventory_count().unwrap(), 0);
+
+    let mut mgr = BootstrapManager::new(store.clone(), Some(root));
+    // Even if `tier0_was_complete` is passed as true, `file_inventory_count() < count_files()`
+    // MUST force Tier 0 backfill so untouched CLI-indexed files enter `file_inventory`.
+    mgr.start_after_refresh(true);
+
+    assert!(
+        wait_for(|| mgr.is_minimum_ready(), 5000),
+        "tier0 backfill did not complete after refresh"
+    );
+    assert_eq!(store.file_inventory_count().unwrap(), 2);
+}
+
+#[test]
+fn test_bootstrap_stop_and_join_cancelled_tier0_does_not_mark_complete_and_resumes_cleanly() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = temp.path().to_path_buf();
+    write_file(&root, "only.rs", "pub fn only_fn() {}");
+
+    // Pre-populate `files` so `count_files() > 0` while `file_inventory` is empty.
+    let store = test_store();
+    store
+        .upsert_file(&types::FileInfo {
+            file_id: FileId::generate("only.rs"),
+            path: "only.rs".into(),
+            language: types::Language::Rust,
+            content_hash: "h_only".into(),
+            status: types::ParseStatus::Success,
+        })
+        .unwrap();
+
+    let mut mgr = BootstrapManager::new(store.clone(), Some(root));
+    // Stop before starting (never completed Tier 0), then call `start_after_refresh(false)`.
+    mgr.stop_and_join();
+    assert!(!mgr.is_minimum_ready());
+
+    mgr.start_after_refresh(false);
+    assert!(
+        wait_for(|| mgr.is_minimum_ready(), 5000),
+        "tier0 must resume after start_after_refresh(false) even when files > 0"
+    );
+    assert_eq!(store.file_inventory_count().unwrap(), 1);
+}

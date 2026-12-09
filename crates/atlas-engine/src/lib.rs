@@ -35,6 +35,8 @@ use std::sync::Arc;
 
 // ── Internal modules ──────────────────────────────────────────────────────
 
+/// Shared content-addressed disk cache for default unannotated single-file `FileFacts`.
+pub mod cas_cache;
 mod closure_planner;
 /// Focus-driven incremental analysis (control plane + materialize).
 pub mod focus;
@@ -57,9 +59,15 @@ pub mod symbol_selector;
 // External consumers should rely only on these. During the current prototype
 // phase, intentional breaking changes are documented rather than shimmed.
 
-/// Extraction: entry points and mode control.
+/// Content-addressed single-file `FileFacts` cache.
+pub use cas_cache::{
+    CasCache, CasCacheConfig, CasFactsKey, DEFAULT_CAS_MAX_ENTRY_BYTES, DEFAULT_CAS_MAX_MB,
+};
+
+/// Extraction: entry points, cancellation trait, and mode/policy control.
 pub use extraction::{
-    ExtractionMode, LanguageFrontend, create_frontend, extract_file_with_mode, parse_analysis_mode,
+    CancelCheck, ExtractionMode, LanguageFrontend, PostExtractPolicy, create_frontend,
+    extract_file_with_mode, extract_file_with_policy, parse_analysis_mode,
 };
 
 /// Sync layer: core indexing pipeline and progress protocol.
@@ -69,10 +77,10 @@ pub use filesync::{
     index_pipeline::PipelinePhaseTiming,
 };
 
-/// Database store and schema version.
+/// Database store, open options, delta refresh, and schema version.
 pub use db::{
     CURRENT_SCHEMA_VERSION, CppCallRegions, CppTypeLookupReadWork, CppTypeLookupSelection,
-    DiscoveredFile, Store,
+    DeltaRefreshOutcome, DeltaRefreshUpsert, DiscoveredFile, Store, StoreOpenOptions,
 };
 
 /// Graph layer: builder, query engine, snapshots, annotation materialization.
@@ -292,6 +300,11 @@ impl Engine {
     /// Access the underlying trace engine.
     pub fn trace_engine(&self) -> &analysis::trace::TraceEngine {
         &self.trace
+    }
+
+    /// Clear the trace engine's in-memory source-file snippet cache.
+    pub fn clear_file_cache(&self) {
+        self.trace.clear_file_cache();
     }
 
     /// Focus materialize stack (structural + dataflow ensure).

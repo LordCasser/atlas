@@ -76,6 +76,27 @@ impl JobTracker {
         self.notify.notify_all();
     }
 
+    /// Clear all in-memory job tracking state during a quiesced delta refresh.
+    pub fn clear(&self) {
+        self.terminal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.built_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.pending_refresh_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.completed_regions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.notify.notify_all();
+    }
+
     /// Block on [`Condvar`] until all `job_ids` reach a terminal state or
     /// `deadline` elapses. Returns `true` if all jobs finished before `deadline`.
     pub fn wait_until_done_or_deadline(&self, job_ids: &[String], deadline: Instant) -> bool {

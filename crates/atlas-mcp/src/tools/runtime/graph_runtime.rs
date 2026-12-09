@@ -79,13 +79,7 @@ impl GraphRuntime {
     ) -> Self {
         let last_graph_signature = store.index_signature().unwrap_or_default();
         let last_graph_generation = invalidation.graph_generation.load(Ordering::Relaxed);
-        let state = Arc::new(GraphState {
-            search: Mutex::new(None),
-            context: Mutex::new(None),
-            graph_initialized: std::sync::atomic::AtomicBool::new(false),
-            last_graph_signature: Mutex::new(last_graph_signature),
-            pending_graph_rebuild: Arc::new(std::sync::Mutex::new(None)),
-        });
+        let state = Arc::new(GraphState::new(last_graph_signature));
         let closure_provider = ClosureGraphProvider::new(Arc::clone(&state));
         Self {
             state,

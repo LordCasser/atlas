@@ -33,21 +33,61 @@ use types::enums::{Confidence, EdgeKind, Provenance};
 use types::ids::EdgeId;
 use types::structs::{DiagnosticLevel, ExtractDiagnostic, FileFacts, RawEdge};
 
-/// Apply all post-extraction enrichments in place.
+/// Controls which project-specific post-extraction augmentations run after
+/// generic language grammar extraction.
 ///
-/// Called from [`crate::extract_file_with_mode`] on every successful path so
-/// index and lazy structural share identical semantics. Non-C files are
-/// no-ops (individual hooks may early-return).
+/// Project semantics (such as Linux kernel C macros) are not C grammar rules:
+/// blob/corpus consumers indexing arbitrary C repositories should pass
+/// [`PostExtractPolicy::None`], while Atlas mainline keeps
+/// [`PostExtractPolicy::LinuxKernel`] as its default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PostExtractPolicy {
+    /// Pure grammar extraction only — no project-specific heuristics.
+    None,
+    /// Apply Linux kernel C macro augmentations (`EXPORT_SYMBOL`, `initcall`,
+    /// `SYSCALL_DEFINE`).
+    #[default]
+    LinuxKernel,
+}
+
+impl PostExtractPolicy {
+    /// Stable identifier used in content-addressed extraction cache keys.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::LinuxKernel => "linux_kernel",
+        }
+    }
+}
+
+/// Apply all post-extraction enrichments in place under the default Atlas
+/// mainline policy ([`PostExtractPolicy::LinuxKernel`]).
+///
+/// Non-C files are no-ops (individual hooks may early-return).
 pub fn apply_post_extract_hooks(facts: &mut FileFacts, source: &str) {
-    let aug = LinuxAugmenter::augment(facts, source);
-    if aug.symbols_exported > 0 || aug.initcall_edges > 0 || aug.syscall_detected > 0 {
-        tracing::info!(
-            path = %facts.file.path,
-            exports = aug.symbols_exported,
-            initcall_edges = aug.initcall_edges,
-            syscalls = aug.syscall_detected,
-            "post-extract: Linux kernel augment applied"
-        );
+    apply_post_extract_hooks_with_policy(facts, source, PostExtractPolicy::LinuxKernel);
+}
+
+/// Apply post-extraction enrichments governed by an explicit [`PostExtractPolicy`].
+pub fn apply_post_extract_hooks_with_policy(
+    facts: &mut FileFacts,
+    source: &str,
+    policy: PostExtractPolicy,
+) {
+    match policy {
+        PostExtractPolicy::None => {}
+        PostExtractPolicy::LinuxKernel => {
+            let aug = LinuxAugmenter::augment(facts, source);
+            if aug.symbols_exported > 0 || aug.initcall_edges > 0 || aug.syscall_detected > 0 {
+                tracing::info!(
+                    path = %facts.file.path,
+                    exports = aug.symbols_exported,
+                    initcall_edges = aug.initcall_edges,
+                    syscalls = aug.syscall_detected,
+                    "post-extract: Linux kernel augment applied"
+                );
+            }
+        }
     }
 }
 
@@ -246,6 +286,74 @@ EXPORT_SYMBOL(my_init);
         assert_eq!(result, 1);
         assert!(facts.symbols[0].exported);
         assert!(facts.exports.contains(&fid));
+    }
+
+    #[cfg(feature = "c")]
+    #[test]
+    fn extract_file_with_policy_none_skips_linux_kernel_heuristics() {
+        let frontend = crate::create_frontend(Language::C).expect("C frontend");
+        let file_id = FileId::generate("generic/mod.c");
+        let path = std::path::Path::new("generic/mod.c");
+        let source = r#"
+int my_init(void) { return 0; }
+EXPORT_SYMBOL(my_init);
+module_init(my_init);
+"#;
+
+        let plain = crate::extract_file_with_policy(
+            &frontend,
+            file_id,
+            path,
+            source,
+            "hash_plain",
+            crate::ExtractionMode::Structural,
+            PostExtractPolicy::None,
+            &(),
+        )
+        .unwrap();
+        let plain_sym = plain
+            .symbols
+            .iter()
+            .find(|s| s.name == "my_init")
+            .expect("my_init symbol");
+        assert!(
+            !plain_sym.exported,
+            "PostExtractPolicy::None must not mark EXPORT_SYMBOL"
+        );
+        assert!(
+            plain
+                .raw_edges
+                .iter()
+                .all(|e| e.kind != EdgeKind::RegistersCallback),
+            "PostExtractPolicy::None must not synthesize initcall edges"
+        );
+
+        let linux = crate::extract_file_with_mode(
+            &frontend,
+            file_id,
+            path,
+            source,
+            "hash_linux",
+            crate::ExtractionMode::Structural,
+            &(),
+        )
+        .unwrap();
+        let linux_sym = linux
+            .symbols
+            .iter()
+            .find(|s| s.name == "my_init")
+            .expect("my_init symbol");
+        assert!(
+            linux_sym.exported,
+            "default extract_file_with_mode must preserve LinuxKernel policy"
+        );
+        assert!(
+            linux
+                .raw_edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::RegistersCallback),
+            "default extract_file_with_mode must preserve initcall edges"
+        );
     }
 
     #[test]

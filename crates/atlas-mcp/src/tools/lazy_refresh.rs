@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use atlas_engine::FileId;
@@ -27,8 +27,10 @@ pub(crate) struct LazyRefreshQueue {
     /// Set when cumulative count crosses threshold — next graph-backed tool
     /// call should spawn a background full-rebuild task.
     rebuild_needed: AtomicBool,
-    /// Set while a background rebuild thread is active (CAS gate).
-    rebuild_in_progress: AtomicBool,
+    /// Epoch of the currently active background rebuild (`0` = no active rebuild).
+    /// Using an epoch-stamped CAS prevents a stale rebuild thread from clearing
+    /// a newer epoch's rebuild slot after soft eviction or delta refresh.
+    rebuild_in_progress_epoch: AtomicU64,
 }
 
 impl LazyRefreshQueue {
@@ -38,7 +40,7 @@ impl LazyRefreshQueue {
             pending_file_ids: Mutex::new(HashSet::new()),
             cumulative_count: AtomicUsize::new(0),
             rebuild_needed: AtomicBool::new(false),
-            rebuild_in_progress: AtomicBool::new(false),
+            rebuild_in_progress_epoch: AtomicU64::new(0),
         })
     }
 
@@ -119,17 +121,54 @@ impl LazyRefreshQueue {
         self.rebuild_needed.store(false, Ordering::Release);
     }
 
-    /// CAS gate: try to claim the rebuild slot for this thread.
+    /// CAS gate: try to claim the rebuild slot for `epoch` (must be non-zero).
     /// Returns true if this thread won the race and should begin building.
-    pub(crate) fn try_start_rebuild(&self) -> bool {
-        self.rebuild_in_progress
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+    pub(crate) fn try_start_rebuild_for_epoch(&self, epoch: u64) -> bool {
+        let token = epoch.max(1);
+        self.rebuild_in_progress_epoch
+            .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
-    /// Release the rebuild slot (called when rebuild completes or fails).
+    /// Release the rebuild slot only if it is still held by `epoch`.
+    pub(crate) fn mark_rebuild_finished_for_epoch(&self, epoch: u64) {
+        let token = epoch.max(1);
+        let _ = self.rebuild_in_progress_epoch.compare_exchange(
+            token,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Clear all queued file writes, counters, and rebuild flags.
+    ///
+    /// Called on idle snapshot soft-eviction and delta refresh so a previously
+    /// discarded or in-flight background rebuild can never permanently wedge
+    /// future full rebuilds.
+    pub(crate) fn reset(&self) {
+        self.pending_file_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.cumulative_count.store(0, Ordering::Release);
+        self.rebuild_needed.store(false, Ordering::Release);
+        self.rebuild_in_progress_epoch.store(0, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_start_rebuild(&self) -> bool {
+        self.try_start_rebuild_for_epoch(1)
+    }
+
+    #[cfg(test)]
     pub(crate) fn mark_rebuild_finished(&self) {
-        self.rebuild_in_progress.store(false, Ordering::Release);
+        self.mark_rebuild_finished_for_epoch(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_rebuild_in_progress(&self) -> bool {
+        self.rebuild_in_progress_epoch.load(Ordering::Acquire) != 0
     }
 }
 
@@ -181,13 +220,34 @@ mod tests {
     #[test]
     fn rebuild_in_progress_is_atomic_gate() {
         let q = LazyRefreshQueue::new();
-        assert!(!q.rebuild_in_progress.load(Ordering::Acquire));
+        assert!(!q.is_rebuild_in_progress());
         assert!(q.try_start_rebuild());
-        assert!(q.rebuild_in_progress.load(Ordering::Acquire));
+        assert!(q.is_rebuild_in_progress());
         assert!(!q.try_start_rebuild()); // second caller loses
         q.mark_rebuild_finished();
-        assert!(!q.rebuild_in_progress.load(Ordering::Acquire));
+        assert!(!q.is_rebuild_in_progress());
         assert!(q.try_start_rebuild()); // gate opens again
+    }
+
+    #[test]
+    fn reset_clears_queue_and_stale_epoch_finish_cannot_unlock_new_epoch() {
+        let q = LazyRefreshQueue::new();
+        q.record_lazy_writes(&[FileId::generate("a.rs")]);
+        q.schedule_full_rebuild();
+        assert!(q.try_start_rebuild_for_epoch(1));
+
+        // Reset simulates idle eviction / delta refresh advancing epoch to 2.
+        q.reset();
+        assert!(q.take_incremental_batch(10).is_empty());
+        assert!(!q.needs_full_rebuild());
+        assert!(!q.is_rebuild_in_progress());
+
+        assert!(q.try_start_rebuild_for_epoch(2));
+        // Stale thread from epoch 1 finishing must NOT release epoch 2's gate.
+        q.mark_rebuild_finished_for_epoch(1);
+        assert!(q.is_rebuild_in_progress());
+        q.mark_rebuild_finished_for_epoch(2);
+        assert!(!q.is_rebuild_in_progress());
     }
 
     #[test]

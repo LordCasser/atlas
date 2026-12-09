@@ -25,12 +25,15 @@ use anyhow::{Context, Result};
 #[cfg(test)]
 use db::DiscoveredFile;
 use db::{ClaimResult, Store};
-use extraction::{CancelCheck, ExtractionMode, create_frontend, extract_file_with_mode};
+use extraction::{
+    CancelCheck, ExtractionMode, PostExtractPolicy, create_frontend, extract_file_with_mode,
+};
 use rayon::prelude::*;
 use types::ids::FileId;
 use types::structs::AnswerQuality;
 use types::{FileFacts, FileInfo, Language, ParseStatus, layer, status};
 
+use crate::cas_cache::{CasCache, CasFactsKey};
 use crate::focus::candidate_scanner::{CandidateScanMode, CandidateScanRequest, scan_candidates};
 
 /// Maximum candidate files to consider for lazy structural loading.
@@ -250,6 +253,8 @@ pub struct LazyStructuralService {
     /// already been verified (or freshly extracted in this process), eliminating
     /// repeated disk reads on valid single-line type declarations.
     verified_type_ranges: Arc<Mutex<HashMap<FileId, String>>>,
+    /// Optional shared content-addressed cache for single-file `FileFacts`.
+    cas_cache: Option<Arc<CasCache>>,
     pub(crate) candidate_provider: Box<dyn CandidateProvider>,
 }
 
@@ -263,6 +268,7 @@ impl Clone for LazyStructuralService {
             project_root: self.project_root.clone(),
             canonical_project_root: self.canonical_project_root.clone(),
             verified_type_ranges: Arc::clone(&self.verified_type_ranges),
+            cas_cache: self.cas_cache.clone(),
             candidate_provider: Box::new(provider),
         }
     }
@@ -280,7 +286,31 @@ impl LazyStructuralService {
             project_root,
             canonical_project_root,
             verified_type_ranges: Arc::new(Mutex::new(HashMap::new())),
+            cas_cache: None,
             candidate_provider: Box::new(provider),
+        }
+    }
+
+    /// Attach an optional shared content-addressed extraction cache.
+    pub fn with_cas_cache(mut self, cas_cache: Option<Arc<CasCache>>) -> Self {
+        self.cas_cache = cas_cache;
+        self
+    }
+
+    /// Clear memoized verified type-range hashes for files changed or deleted
+    /// by an incremental delta refresh.
+    pub fn invalidate_verified_type_ranges(&self, file_ids: &[FileId]) {
+        if let Ok(mut cache) = self.verified_type_ranges.lock() {
+            for file_id in file_ids {
+                cache.remove(file_id);
+            }
+        }
+    }
+
+    /// Clear all memoized verified type-range hashes (used on full refresh reset).
+    pub fn clear_verified_type_ranges(&self) {
+        if let Ok(mut cache) = self.verified_type_ranges.lock() {
+            cache.clear();
         }
     }
 
@@ -326,6 +356,7 @@ impl LazyStructuralService {
             project_root,
             canonical_project_root,
             verified_type_ranges: Arc::new(Mutex::new(HashMap::new())),
+            cas_cache: None,
             candidate_provider: provider,
         }
     }
@@ -710,6 +741,7 @@ impl LazyStructuralService {
                     result.budget_exceeded = true;
                     break;
                 }
+                let cas_cache = self.cas_cache.as_deref();
                 let outcomes: Vec<(FileId, String, Result<FileFacts>)> = chunk
                     .par_iter()
                     .map(|(file_id, info)| {
@@ -717,6 +749,7 @@ impl LazyStructuralService {
                             info,
                             project_root,
                             canonical_root.as_deref(),
+                            cas_cache,
                         );
                         (*file_id, info.path.clone(), extracted)
                     })
@@ -773,6 +806,7 @@ impl LazyStructuralService {
             file_info,
             self.project_root.as_deref(),
             canonical_root.as_deref(),
+            self.cas_cache.as_deref(),
         )
     }
 
@@ -947,6 +981,7 @@ impl LazyStructuralService {
                 }
 
                 // Parallel pure-CPU extraction phase (zero DB lock held).
+                let cas_cache = self.cas_cache.as_deref();
                 let extracted: Vec<(FileId, String, String, Result<FileFacts>)> = claimed_work
                     .par_iter()
                     .map(|(file_id, job_id, info)| {
@@ -954,6 +989,7 @@ impl LazyStructuralService {
                             info,
                             project_root,
                             canonical_root.as_deref(),
+                            cas_cache,
                         );
                         (*file_id, job_id.clone(), info.path.clone(), facts)
                     })
@@ -1084,27 +1120,20 @@ impl LazyStructuralService {
         // Extract BEFORE any destructive invalidation — if extraction fails,
         // no destructive operations have been performed.
         // Post-extract hooks run inside extract_file_with_mode (shared with index).
-        let facts = if let Some(t) = token {
-            extract_file_with_mode(
-                &frontend,
-                *file_id,
-                std::path::Path::new(&file_info.path),
-                &source,
-                &content_hash,
-                ExtractionMode::Structural,
-                t,
-            )?
-        } else {
-            extract_file_with_mode(
-                &frontend,
-                *file_id,
-                std::path::Path::new(&file_info.path),
-                &source,
-                &content_hash,
-                ExtractionMode::Structural,
-                &(),
-            )?
-        };
+        let no_cancel = ();
+        let cancel: &dyn CancelCheck = token.unwrap_or(&no_cancel);
+        let facts = extract_with_optional_cas(
+            self.cas_cache.as_deref(),
+            &frontend,
+            *file_id,
+            std::path::Path::new(&file_info.path),
+            file_info.language,
+            &source,
+            &content_hash,
+            ExtractionMode::Structural,
+            "structural",
+            cancel,
+        )?;
 
         // CP6: check cancellation before DB write — most critical checkpoint;
         // prevents completed extraction from writing to DB when budget exhausted.
@@ -1303,10 +1332,60 @@ fn ensure_within_project_root(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn extract_with_optional_cas(
+    cas: Option<&CasCache>,
+    frontend: &extraction::LanguageFrontend,
+    file_id: FileId,
+    file_path: &Path,
+    language: Language,
+    source: &str,
+    content_hash: &str,
+    mode: ExtractionMode,
+    mode_tag: &str,
+    token: &dyn CancelCheck,
+) -> Result<FileFacts> {
+    if let Some(cas) = cas {
+        let rel_path = file_path.to_string_lossy().replace('\\', "/");
+        let key = CasFactsKey {
+            file_id,
+            rel_path: rel_path.as_str(),
+            content_hash,
+            language,
+            mode_tag,
+            policy: PostExtractPolicy::LinuxKernel,
+        };
+        if let Some(hit) = cas.get_facts(&key) {
+            return Ok(hit);
+        }
+        let facts = extract_file_with_mode(
+            frontend,
+            file_id,
+            file_path,
+            source,
+            content_hash,
+            mode,
+            token,
+        )?;
+        cas.put_facts(&key, &facts);
+        return Ok(facts);
+    }
+    extract_file_with_mode(
+        frontend,
+        file_id,
+        file_path,
+        source,
+        content_hash,
+        mode,
+        token,
+    )
+}
+
 fn extract_resolution_symbols_facts_pure(
     file_info: &FileInfo,
     project_root: Option<&Path>,
     canonical_root: Option<&Path>,
+    cas_cache: Option<&CasCache>,
 ) -> Result<FileFacts> {
     let frontend = create_frontend(file_info.language)
         .ok_or_else(|| anyhow::anyhow!("frontend not available for {:?}", file_info.language))?;
@@ -1314,13 +1393,16 @@ fn extract_resolution_symbols_facts_pure(
     ensure_within_project_root(&resolved_path, project_root, canonical_root)?;
     let src = workspace::read_source(&resolved_path)
         .with_context(|| format!("failed to read {}", resolved_path.display()))?;
-    extract_file_with_mode(
+    extract_with_optional_cas(
+        cas_cache,
         &frontend,
         file_info.file_id,
         Path::new(&file_info.path),
+        file_info.language,
         &src.text,
         &src.file_hash,
         ExtractionMode::ResolutionSymbols,
+        "resolution_symbols",
         &(),
     )
 }
@@ -1329,6 +1411,7 @@ fn extract_structural_facts_pure(
     file_info: &FileInfo,
     project_root: Option<&Path>,
     canonical_root: Option<&Path>,
+    cas_cache: Option<&CasCache>,
 ) -> Result<FileFacts> {
     let frontend = create_frontend(file_info.language)
         .ok_or_else(|| anyhow::anyhow!("frontend not available for {:?}", file_info.language))?;
@@ -1343,13 +1426,16 @@ fn extract_structural_facts_pure(
             LAZY_STRUCTURAL_MAX_FILE_BYTES
         ));
     }
-    extract_file_with_mode(
+    extract_with_optional_cas(
+        cas_cache,
         &frontend,
         file_info.file_id,
         Path::new(&file_info.path),
+        file_info.language,
         &src.text,
         &src.file_hash,
         ExtractionMode::Structural,
+        "structural",
         &(),
     )
 }
@@ -1359,14 +1445,20 @@ fn extract_structural_facts_pure(
 // ---------------------------------------------------------------------------
 
 /// Rebuild the structural layer for a single file.
-///
-/// This is a free function (not a method) so it can be injected as a callback
-/// into `LazyDataflowService` for transparent self-healing without creating
-/// a circular dependency between the `lazy` and `atlas-engine` crates.
 pub fn rebuild_structural_for_file(
     store: &Store,
     project_root: Option<&std::path::Path>,
     file_id: &FileId,
+) -> anyhow::Result<()> {
+    rebuild_structural_for_file_with_cas(store, project_root, file_id, None)
+}
+
+/// Rebuild the structural layer for a single file with an optional shared [`CasCache`].
+pub fn rebuild_structural_for_file_with_cas(
+    store: &Store,
+    project_root: Option<&std::path::Path>,
+    file_id: &FileId,
+    cas_cache: Option<&CasCache>,
 ) -> anyhow::Result<()> {
     // 1. Get file info from store (or inventory fallback)
     let file_info = match store.get_file(file_id)? {
@@ -1431,13 +1523,16 @@ pub fn rebuild_structural_for_file(
     }
 
     // 6. Extract structural layer (post-extract hooks run inside extract_file_with_mode)
-    let facts = extract_file_with_mode(
+    let facts = extract_with_optional_cas(
+        cas_cache,
         &frontend,
         *file_id,
         std::path::Path::new(&file_info.path),
+        file_info.language,
         &source,
         &content_hash,
         ExtractionMode::Structural,
+        "structural",
         &(),
     )?;
 

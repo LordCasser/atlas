@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use atlas_engine::{Engine, FocusMaterialize, Store};
+use atlas_engine::{CasCache, Engine, FocusMaterialize, Store};
 
 use crate::tools::lazy_refresh::LazyRefreshQueue;
 
@@ -37,11 +37,21 @@ impl ActiveProject {
     ///
     /// Single construction point for Focus materialize configuration.
     pub fn new(store: Arc<Store>, root: PathBuf) -> Result<Arc<Self>> {
+        Self::new_with_cas(store, root, None)
+    }
+
+    /// Create a new ActiveProject with an optional shared [`CasCache`].
+    pub fn new_with_cas(
+        store: Arc<Store>,
+        root: PathBuf,
+        cas_cache: Option<Arc<CasCache>>,
+    ) -> Result<Arc<Self>> {
         let lazy_refresh_queue = LazyRefreshQueue::new();
         let invalidation = Arc::new(RuntimeInvalidation::new());
 
         // One Focus materialize stack for the project (required at FocusRuntime construction).
-        let materialize = FocusMaterialize::open(store.clone(), Some(root.clone()));
+        let materialize =
+            FocusMaterialize::open_with_cas(store.clone(), Some(root.clone()), cas_cache);
 
         let query_runtime = QueryRuntime::new(
             store.clone(),

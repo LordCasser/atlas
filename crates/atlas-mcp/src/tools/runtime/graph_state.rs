@@ -4,7 +4,7 @@
 //! `&self`, enabling `Arc<ActiveProject>` to share state without external locks.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use atlas_engine::{
@@ -14,15 +14,36 @@ use atlas_engine::{
 use crate::tools::lazy_refresh;
 use crate::tools::runtime::graph_provider::GraphProvider;
 
+type PendingGraphRebuild = Arc<Mutex<Option<(u64, Arc<GraphEngine>)>>>;
+
 pub(crate) struct GraphState {
     pub(crate) search: Mutex<Option<SearchEngine>>,
     pub(crate) context: Mutex<Option<ContextBuilder>>,
     pub(crate) graph_initialized: AtomicBool,
     pub(crate) last_graph_signature: Mutex<String>,
-    pub(crate) pending_graph_rebuild: Arc<Mutex<Option<Arc<GraphEngine>>>>,
+    pub(crate) pending_graph_rebuild: PendingGraphRebuild,
+    /// Monotonically increasing epoch bumped on every soft eviction, delta
+    /// refresh, or shutdown so stale background rebuilds can never overwrite
+    /// fresh post-eviction / post-refresh state.
+    epoch: Arc<AtomicU64>,
+    rebuild_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl GraphState {
+    pub(crate) fn new(last_graph_signature: String) -> Self {
+        Self {
+            search: Mutex::new(None),
+            context: Mutex::new(None),
+            graph_initialized: AtomicBool::new(false),
+            last_graph_signature: Mutex::new(last_graph_signature),
+            pending_graph_rebuild: Arc::new(Mutex::new(None)),
+            epoch: Arc::new(AtomicU64::new(1)),
+            rebuild_handle: Mutex::new(None),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub(crate) fn init_with(&self, search: SearchEngine, context: ContextBuilder) {
         *self.search.lock().unwrap() = Some(search);
         *self.context.lock().unwrap() = Some(context);
@@ -89,35 +110,174 @@ impl GraphState {
         store: Arc<Store>,
         lazy_refresh_queue: Arc<lazy_refresh::LazyRefreshQueue>,
     ) {
-        if let Some(graph) = self
+        if let Some((built_epoch, graph)) = self
             .pending_graph_rebuild
             .lock()
             .ok()
             .and_then(|mut p| p.take())
         {
-            tracing::info!("Applying background-built graph snapshot");
-            self.swap_graph(&store, graph);
-            lazy_refresh_queue.mark_rebuild_applied();
-            lazy_refresh_queue.mark_rebuild_finished();
+            let current_epoch = self.epoch.load(Ordering::Acquire);
+            if built_epoch == current_epoch
+                && self.graph_initialized.load(Ordering::Acquire)
+                && !self.shutdown.load(Ordering::Acquire)
+            {
+                tracing::info!("Applying background-built graph snapshot");
+                self.swap_graph(&store, graph);
+                lazy_refresh_queue.mark_rebuild_applied();
+            } else {
+                tracing::debug!(
+                    built_epoch,
+                    current_epoch,
+                    "Discarding stale background-built graph snapshot"
+                );
+            }
+            lazy_refresh_queue.mark_rebuild_finished_for_epoch(built_epoch);
             return;
         }
 
-        if lazy_refresh_queue.needs_full_rebuild() && lazy_refresh_queue.try_start_rebuild() {
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+
+        // Reap any previously finished rebuild thread handle before spawning.
+        let finished_handle = self.rebuild_handle.lock().ok().and_then(|mut slot| {
+            if slot.as_ref().is_some_and(|h| h.is_finished()) {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some(handle) = finished_handle {
+            let _ = handle.join();
+        }
+
+        let spawn_epoch = self.epoch.load(Ordering::Acquire);
+        if lazy_refresh_queue.needs_full_rebuild()
+            && lazy_refresh_queue.try_start_rebuild_for_epoch(spawn_epoch)
+        {
+            let mut handle_slot = self
+                .rebuild_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.shutdown.load(Ordering::Acquire)
+                || self.epoch.load(Ordering::Acquire) != spawn_epoch
+                || handle_slot.is_some()
+            {
+                let rearm = handle_slot.is_some()
+                    && !self.shutdown.load(Ordering::Acquire)
+                    && self.epoch.load(Ordering::Acquire) == spawn_epoch;
+                lazy_refresh_queue.mark_rebuild_finished_for_epoch(spawn_epoch);
+                if rearm {
+                    lazy_refresh_queue.schedule_full_rebuild();
+                }
+                return;
+            }
             tracing::info!("Spawning background full graph rebuild (non-blocking)");
             let pending = Arc::clone(&self.pending_graph_rebuild);
             let queue = Arc::clone(&lazy_refresh_queue);
-            std::thread::spawn(move || match GraphEngine::from_store(&store, 0.3) {
-                Ok(graph) => {
-                    if let Ok(mut slot) = pending.lock() {
-                        *slot = Some(Arc::new(graph));
+            let shutdown = Arc::clone(&self.shutdown);
+            let epoch_ref = Arc::clone(&self.epoch);
+            let handle = std::thread::spawn(move || {
+                if shutdown.load(Ordering::Acquire)
+                    || epoch_ref.load(Ordering::Acquire) != spawn_epoch
+                {
+                    queue.mark_rebuild_finished_for_epoch(spawn_epoch);
+                    return;
+                }
+                match GraphEngine::from_store(&store, 0.3) {
+                    Ok(graph) => {
+                        if shutdown.load(Ordering::Acquire)
+                            || epoch_ref.load(Ordering::Acquire) != spawn_epoch
+                        {
+                            queue.mark_rebuild_finished_for_epoch(spawn_epoch);
+                            return;
+                        }
+                        if let Ok(mut slot) = pending.lock()
+                            && epoch_ref.load(Ordering::Acquire) == spawn_epoch
+                            && !shutdown.load(Ordering::Acquire)
+                        {
+                            *slot = Some((spawn_epoch, Arc::new(graph)));
+                            return;
+                        }
+                        queue.mark_rebuild_finished_for_epoch(spawn_epoch);
+                    }
+                    Err(e) => {
+                        tracing::error!("Background graph rebuild failed: {:#}", e);
+                        queue.mark_rebuild_finished_for_epoch(spawn_epoch);
+                        if !shutdown.load(Ordering::Acquire)
+                            && epoch_ref.load(Ordering::Acquire) == spawn_epoch
+                        {
+                            queue.schedule_full_rebuild();
+                        }
                     }
                 }
-                Err(e) => {
-                    tracing::error!("Background graph rebuild failed: {:#}", e);
-                    queue.mark_rebuild_finished();
-                    queue.schedule_full_rebuild();
-                }
             });
+            *handle_slot = Some(handle);
+        }
+    }
+
+    /// Release the in-memory `GraphSnapshot` / `SearchEngine` / `ContextBuilder`
+    /// so idle project slots reclaim heap memory. Advances `epoch` and resets
+    /// `LazyRefreshQueue` so stale background rebuilds are discarded and cannot
+    /// lock out future rebuilds.
+    pub(crate) fn evict_in_memory_snapshot(&self, queue: &lazy_refresh::LazyRefreshQueue) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let mut search_guard = self.search.lock().unwrap_or_else(|e| e.into_inner());
+        let mut context_guard = self.context.lock().unwrap_or_else(|e| e.into_inner());
+        *search_guard = None;
+        *context_guard = None;
+        if let Ok(mut pending) = self.pending_graph_rebuild.lock() {
+            *pending = None;
+        }
+        if let Ok(mut sig) = self.last_graph_signature.lock() {
+            sig.clear();
+        }
+        self.graph_initialized.store(false, Ordering::Release);
+        queue.reset();
+    }
+
+    /// Quiesce and join any in-flight background graph rebuild thread for a
+    /// delta refresh WITHOUT permanently setting `shutdown`, then clear all
+    /// cached graph state and reset `LazyRefreshQueue`.
+    pub(crate) fn quiesce_rebuild_for_refresh(&self, queue: &lazy_refresh::LazyRefreshQueue) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let handle = self
+            .rebuild_handle
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        let mut search_guard = self.search.lock().unwrap_or_else(|e| e.into_inner());
+        let mut context_guard = self.context.lock().unwrap_or_else(|e| e.into_inner());
+        *search_guard = None;
+        *context_guard = None;
+        if let Ok(mut pending) = self.pending_graph_rebuild.lock() {
+            *pending = None;
+        }
+        if let Ok(mut sig) = self.last_graph_signature.lock() {
+            sig.clear();
+        }
+        self.graph_initialized.store(false, Ordering::Release);
+        queue.reset();
+    }
+
+    /// Stop and synchronously join any in-flight background graph rebuild thread
+    /// so its cloned `Arc<Store>` is released before SQLite handles must close.
+    pub(crate) fn join_rebuild_thread(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let handle = self
+            .rebuild_handle
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        if let Ok(mut pending) = self.pending_graph_rebuild.lock() {
+            *pending = None;
         }
     }
 
@@ -212,15 +372,9 @@ impl GraphState {
     }
 }
 
-impl Clone for GraphState {
-    fn clone(&self) -> Self {
-        Self {
-            search: Mutex::new(None),
-            context: Mutex::new(None),
-            graph_initialized: AtomicBool::new(self.graph_initialized.load(Ordering::Acquire)),
-            last_graph_signature: Mutex::new(self.last_graph_signature.lock().unwrap().clone()),
-            pending_graph_rebuild: Arc::clone(&self.pending_graph_rebuild),
-        }
+impl Drop for GraphState {
+    fn drop(&mut self) {
+        self.join_rebuild_thread();
     }
 }
 
@@ -293,13 +447,7 @@ mod tests {
         store.init_schema().unwrap();
         let f1 = seed_file_with_symbol(&store, "src/one.ts", "fnOne");
 
-        let state = GraphState {
-            search: Mutex::new(None),
-            context: Mutex::new(None),
-            graph_initialized: AtomicBool::new(false),
-            last_graph_signature: Mutex::new(String::new()),
-            pending_graph_rebuild: Arc::new(Mutex::new(None)),
-        };
+        let state = GraphState::new(String::new());
         let extractor = SourceExtractor::new(store.clone(), std::path::PathBuf::from("."));
         state
             .ensure_initialized(&store, &extractor, Path::new("."))

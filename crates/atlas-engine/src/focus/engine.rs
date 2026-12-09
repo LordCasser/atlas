@@ -31,7 +31,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -493,6 +493,32 @@ impl ClosureEngine {
         files: &HashSet<FileId>,
         timeout: Duration,
     ) -> Result<usize> {
+        self.build_dataflow_for_closure_with_timeout_and_cancel(
+            closure_id, seed, max_depth, files, timeout, None,
+        )
+    }
+
+    /// Variant of [`Self::build_dataflow_for_closure_with_timeout`] that also
+    /// honors an external cooperative shutdown flag (`CancelCheck`).
+    pub fn build_dataflow_for_closure_with_timeout_and_cancel(
+        &self,
+        closure_id: &str,
+        seed: &FocusSeed,
+        max_depth: usize,
+        files: &HashSet<FileId>,
+        timeout: Duration,
+        shutdown_flag: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        struct ShutdownCancel<'a>(Option<&'a AtomicBool>);
+        impl extraction::CancelCheck for ShutdownCancel<'_> {
+            fn is_cancelled(&self) -> bool {
+                self.0.is_some_and(|flag| flag.load(Ordering::Acquire))
+            }
+        }
+        let cancel = ShutdownCancel(shutdown_flag);
+        if shutdown_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            anyhow::bail!("Focus dataflow cancelled due to shutdown");
+        }
         match seed {
             FocusSeed::Position {
                 file_id,
@@ -503,14 +529,17 @@ impl ClosureEngine {
                     anyhow::bail!("dataflow position seed is outside the completed Focus closure");
                 }
                 let label = format!("{}:{line}:{column}", file_id.to_hex());
-                Self::wait_for_dataflow_with_timeout(&label, timeout, || {
-                    self.materialize.dataflow().ensure_for_position_with_depth(
-                        file_id,
-                        *line,
-                        *column,
-                        max_depth,
-                        Some(closure_id),
-                    )
+                Self::wait_for_dataflow_with_timeout(&label, timeout, shutdown_flag, || {
+                    self.materialize
+                        .dataflow()
+                        .ensure_for_position_with_depth_and_cancel(
+                            file_id,
+                            *line,
+                            *column,
+                            max_depth,
+                            Some(closure_id),
+                            &cancel,
+                        )
                 })?;
                 Ok(1)
             }
@@ -551,6 +580,9 @@ impl ClosureEngine {
 
                 let deadline = Instant::now() + timeout;
                 for symbol in &candidates {
+                    if shutdown_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                        anyhow::bail!("Focus dataflow cancelled due to shutdown");
+                    }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         anyhow::bail!("dataflow timeout reached for '{}'", symbol.qualified_name);
@@ -558,12 +590,16 @@ impl ClosureEngine {
                     Self::wait_for_dataflow_with_timeout(
                         &symbol.qualified_name,
                         remaining,
+                        shutdown_flag,
                         || {
-                            self.materialize.dataflow().ensure_for_function_with_depth(
-                                &symbol.id,
-                                max_depth,
-                                Some(closure_id),
-                            )
+                            self.materialize
+                                .dataflow()
+                                .ensure_for_function_with_depth_and_cancel(
+                                    &symbol.id,
+                                    max_depth,
+                                    Some(closure_id),
+                                    &cancel,
+                                )
                         },
                     )?;
                 }
@@ -584,6 +620,9 @@ impl ClosureEngine {
                 candidates.sort_by_key(|symbol| symbol.id.to_hex());
                 let deadline = Instant::now() + timeout;
                 for symbol in &candidates {
+                    if shutdown_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                        anyhow::bail!("Focus dataflow cancelled due to shutdown");
+                    }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         anyhow::bail!("dataflow timeout reached for '{}'", symbol.qualified_name);
@@ -591,12 +630,16 @@ impl ClosureEngine {
                     Self::wait_for_dataflow_with_timeout(
                         &symbol.qualified_name,
                         remaining,
+                        shutdown_flag,
                         || {
-                            self.materialize.dataflow().ensure_for_function_with_depth(
-                                &symbol.id,
-                                max_depth,
-                                Some(closure_id),
-                            )
+                            self.materialize
+                                .dataflow()
+                                .ensure_for_function_with_depth_and_cancel(
+                                    &symbol.id,
+                                    max_depth,
+                                    Some(closure_id),
+                                    &cancel,
+                                )
                         },
                     )?;
                 }
@@ -611,11 +654,15 @@ impl ClosureEngine {
     fn wait_for_dataflow_with_timeout(
         label: &str,
         timeout: Duration,
+        shutdown_flag: Option<&AtomicBool>,
         mut ensure: impl FnMut() -> Result<types::lazy::LazyWindow>,
     ) -> Result<()> {
         let wait_started = Instant::now();
         let mut backoff_ms = 2u64;
         loop {
+            if shutdown_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                anyhow::bail!("Focus dataflow cancelled due to shutdown");
+            }
             let window = ensure().with_context(|| format!("dataflow build failed for {label}"))?;
             let complete = window
                 .quality

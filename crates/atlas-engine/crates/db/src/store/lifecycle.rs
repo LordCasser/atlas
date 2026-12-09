@@ -66,46 +66,98 @@ pub const KEY_RESOLUTION_CONFIG_HASH: &str = "resolution_config_hash";
 /// Key for the graph generation counter in project_metadata.
 pub const KEY_GRAPH_GENERATION: &str = "graph_generation_version";
 
+/// Configurable SQLite memory and connection-pool budgets for [`Store::open_db_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreOpenOptions {
+    /// Page cache size in KiB for the write connection (default: 65536 = 64 MiB).
+    pub write_cache_kib: usize,
+    /// Total page cache budget in KiB split across lazy read-pool slots
+    /// (default: 65536 = 64 MiB).
+    pub read_cache_total_kib: usize,
+    /// `PRAGMA mmap_size` cap in bytes; `0` disables SQLite mmap
+    /// (default: 268_435_456 = 256 MiB).
+    pub mmap_size_bytes: u64,
+}
+
+impl Default for StoreOpenOptions {
+    fn default() -> Self {
+        Self {
+            write_cache_kib: crate::store::READ_CACHE_BUDGET_KIB,
+            read_cache_total_kib: crate::store::READ_CACHE_BUDGET_KIB,
+            mmap_size_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+impl StoreOpenOptions {
+    /// Construct options from MiB cache and mmap budgets.
+    ///
+    /// Both the write connection and the read pool (in aggregate across all
+    /// pooled connections) receive `cache_mb` MiB each; `mmap_mb == 0` disables
+    /// SQLite mmap.
+    pub fn with_budget_mb(cache_mb: u32, mmap_mb: u32) -> Self {
+        let cache_kib = (cache_mb.max(1) as usize).saturating_mul(1024);
+        let mmap_bytes = u64::from(mmap_mb).saturating_mul(1024 * 1024);
+        Self {
+            write_cache_kib: cache_kib,
+            read_cache_total_kib: cache_kib,
+            mmap_size_bytes: mmap_bytes,
+        }
+    }
+}
+
 // ── Lifecycle ───────────────────────────────────────────────────────────────
 
 impl Store {
-    /// Open or create a SQLite database at the given file path.
+    /// Open or create a SQLite database at the given file path using default
+    /// performance PRAGMAs (~64 MiB cache, 256 MiB mmap).
     ///
     /// This is a low-level primitive: it does **not** create any directories,
     /// discover project roots, or validate the path. The caller is responsible
     /// for ensuring the parent directory exists (typically via
     /// `Workspace::ensure_atlas_dir`).
-    ///
-    /// Performance PRAGMAs (WAL journal, NORMAL sync, foreign keys, busy
-    /// timeout, mmap, temp memory, ~64 MB cache) are applied on open.
     pub fn open_db(db_path: &Path) -> anyhow::Result<Self> {
+        Self::open_db_with_options(db_path, StoreOpenOptions::default())
+    }
+
+    /// Open or create a SQLite database at the given file path with explicit
+    /// page-cache and mmap budgets.
+    pub fn open_db_with_options(db_path: &Path, options: StoreOpenOptions) -> anyhow::Result<Self> {
         let conn = Connection::open(db_path)?;
+        let write_cache_kib = options.write_cache_kib.max(1024);
 
         // Performance pragmas
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 10000;
-            PRAGMA cache_size = -65536; -- ~64 MB
-            PRAGMA temp_store = MEMORY;
-            PRAGMA mmap_size = 268435456; -- 256 MB
-            "#,
-        )?;
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 10000;
+             PRAGMA cache_size = -{write_cache_kib};
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = {};",
+            options.mmap_size_bytes
+        ))?;
 
         // Configure a lazy pool of dedicated read connections. Connections open
         // on demand up to `pool_size` so single-threaded workloads open only 1
         // reader FD while parallel Rayon workers expand smoothly under contention.
-        // The 64 MiB read-side cache budget is split evenly across `pool_size`
-        // (minimum 8 MiB per slot, capping worst-case read cache at 64 MiB).
+        // The read-side cache budget is split evenly across `pool_size` so total
+        // read cache stays bounded by `read_cache_total_kib`.
         let pool_size = crate::store::read_pool_size();
-        let cache_kib = (crate::store::READ_CACHE_BUDGET_KIB / pool_size).max(8 * 1024);
+        let read_total_kib = options.read_cache_total_kib.max(1024);
+        let cache_kib = (read_total_kib / pool_size).max(1024).min(read_total_kib);
         let read_pool = Some(crate::store::LazyReadPool::new(
             db_path.to_path_buf(),
             pool_size,
             cache_kib,
+            options.mmap_size_bytes,
         ));
+
+        let effective_options = StoreOpenOptions {
+            write_cache_kib,
+            read_cache_total_kib: read_total_kib,
+            mmap_size_bytes: options.mmap_size_bytes,
+        };
 
         Ok(Self {
             reader: StoreReader {
@@ -113,8 +165,10 @@ impl Store {
                 read_pool,
                 inventory_generation: std::sync::atomic::AtomicU64::new(0),
                 inventory_scan_cache: std::sync::RwLock::new(None),
+                inventory_scan_cache_present: std::sync::atomic::AtomicBool::new(false),
             },
             db_path: db_path.to_path_buf(),
+            open_options: effective_options,
         })
     }
 
@@ -142,8 +196,10 @@ impl Store {
                 read_pool: None,
                 inventory_generation: std::sync::atomic::AtomicU64::new(0),
                 inventory_scan_cache: std::sync::RwLock::new(None),
+                inventory_scan_cache_present: std::sync::atomic::AtomicBool::new(false),
             },
             db_path: db_path.to_path_buf(),
+            open_options: StoreOpenOptions::default(),
         })
     }
 
@@ -161,8 +217,10 @@ impl Store {
                 read_pool: None,
                 inventory_generation: std::sync::atomic::AtomicU64::new(0),
                 inventory_scan_cache: std::sync::RwLock::new(None),
+                inventory_scan_cache_present: std::sync::atomic::AtomicBool::new(false),
             },
             db_path: PathBuf::from(":memory:"),
+            open_options: StoreOpenOptions::default(),
         })
     }
 

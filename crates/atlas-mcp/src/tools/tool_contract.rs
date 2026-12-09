@@ -91,7 +91,12 @@ impl ToolContract {
 pub fn contract_for(tool_name: &str, args: &Value) -> ToolContract {
     match tool_name {
         // ── Project lifecycle ──
-        "project" if args.get("action").and_then(|v| v.as_str()) == Some("open") => {
+        "project"
+            if matches!(
+                args.get("action").and_then(|v| v.as_str()),
+                Some("open" | "close" | "refresh")
+            ) =>
+        {
             ToolContract::ProjectLifecycle
         }
         "project" => ToolContract::StatusRead,
