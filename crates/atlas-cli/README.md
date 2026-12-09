@@ -12,6 +12,7 @@ CLI binary for Atlas. Command dispatch, logging, and integration tests.
 | `atlas status` | Show index statistics, catalog tier, and project health |
 | `atlas doctor` | Check schema, SQLite, grammar, capability readiness |
 | `atlas files` | List indexed files with language and parse status |
+| `atlas store` | Inspect, prune, and clean recorded Atlas databases and CAS disk usage (`~/.atlas-store`) |
 | `atlas mcp` | Start MCP server (requires `mcp` feature) |
 
 ## Build features

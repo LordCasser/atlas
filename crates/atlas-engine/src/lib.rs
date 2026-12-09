@@ -51,6 +51,8 @@ pub mod precision;
 /// Scoped search service: shared search orchestration with lazy structural fallback.
 pub mod scoped_search;
 mod source_extractor;
+/// User-level registry of created Atlas SQLite databases and CAS caches (`~/.atlas-store`).
+pub mod store_registry;
 /// Unified symbol resolution with fault-tolerant scoring.
 pub mod symbol_selector;
 
@@ -62,6 +64,13 @@ pub mod symbol_selector;
 /// Content-addressed single-file `FileFacts` cache.
 pub use cas_cache::{
     CasCache, CasCacheConfig, CasFactsKey, DEFAULT_CAS_MAX_ENTRY_BYTES, DEFAULT_CAS_MAX_MB,
+};
+
+/// User-level Atlas database & CAS disk-usage registry (`~/.atlas-store`).
+pub use store_registry::{
+    DEFAULT_STORE_REGISTRY_FILENAME, ENV_ATLAS_STORE_REGISTRY, StoreCasEntry, StoreCasStats,
+    StoreCleanFilter, StoreCleanReport, StoreEntryStats, StoreRegistry, StoreRegistryEntry,
+    StoreSkippedEntry, StoreUsageSummary,
 };
 
 /// Extraction: entry points, cancellation trait, and mode/policy control.

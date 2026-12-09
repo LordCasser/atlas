@@ -9,8 +9,9 @@ All notable changes to Atlas will be documented in this file.
 Atlas 1.8.0 introduces single-process multi-project MCP slots with per-request
 `project_path` routing and bounded resource budgets, cross-worktree atomic
 sharded `FileFacts` CAS caching, online incremental `project(action="refresh")`
-delta invalidation, and explicit `PostExtractPolicy` decoupling for downstream
-engine consumers.
+delta invalidation, a user-level `~/.atlas-store` database registry with
+`atlas store` disk-usage and cleanup commands, and explicit `PostExtractPolicy`
+decoupling for downstream engine consumers.
 
 ### Upgrading
 
@@ -84,7 +85,24 @@ engine consumers.
   `LinuxKernel`) and `extract_file_with_policy` on `extraction` and the
   `atlas-engine` facade (preserving `LinuxKernel` as the default for
   `extract_file_with_mode`), alongside `CancelCheck`, `StoreOpenOptions`,
-  `CasCache`, `CasCacheConfig`, `DeltaRefreshUpsert`, and `DeltaRefreshOutcome`.
+  `CasCache`, `CasCacheConfig`, `DeltaRefreshUpsert`, `DeltaRefreshOutcome`,
+  and `StoreRegistry`.
+
+### Global Store Registry (`~/.atlas-store`) & Disk Management CLI
+
+- **Automatic database & CAS tracking**: Whenever Atlas creates or opens a
+  persistent `.atlas/atlas.db` (via `atlas index`, `atlas sync`, TUI, or MCP
+  `project(action="open")`) or opens a shared `--cas-dir`, it atomically
+  records a deduplicated entry in `~/.atlas-store` (override or disable via
+  `ATLAS_STORE_REGISTRY`; fail-open so registry I/O errors never interrupt
+  indexing or MCP).
+- **Disk usage inspection & safe cleanup (`atlas store`)**: Added `atlas store`
+  (`list` default, `stats`, `prune [--dry-run]`, and
+  `clean --project <PATH> | --older-than <DAYS> | --all [--include-cas] [--dry-run] [--force]`).
+  Reports per-database and aggregate disk usage across `.db`, `-wal`/`-shm`,
+  `.corrupt.*` backups, and recorded CAS caches; checks active PID locks before
+  deletion unless `--force` is passed; and deletes only Atlas-owned files plus
+  empty `.atlas` directories without touching project source files.
 
 ---
 

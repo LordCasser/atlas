@@ -106,6 +106,15 @@ pub enum Commands {
         #[arg(short, long, default_value = ".")]
         project: String,
     },
+    /// Inspect and clean recorded Atlas databases and disk usage (~/.atlas-store)
+    Store {
+        /// Override registry file path (defaults to ~/.atlas-store or $ATLAS_STORE_REGISTRY)
+        #[arg(long, global = true)]
+        registry: Option<std::path::PathBuf>,
+
+        #[command(subcommand)]
+        action: Option<StoreCommands>,
+    },
     /// Start MCP server
     #[cfg(feature = "mcp")]
     Mcp {
@@ -133,6 +142,98 @@ pub enum Commands {
         #[arg(long, default_value_t = 1024)]
         cas_max_mb: u64,
     },
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum StoreCommands {
+    /// List recorded Atlas databases, CAS caches, and disk usage (default)
+    List,
+    /// Show compact aggregate disk usage statistics across all recorded stores
+    Stats,
+    /// Remove stale registry entries whose database files no longer exist on disk
+    Prune {
+        /// Show what would be pruned without modifying the registry
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Delete Atlas database files and remove their registry entries
+    Clean {
+        /// Clean the database for a specific project root or database path
+        #[arg(long, conflicts_with_all = ["older_than", "all"])]
+        project: Option<std::path::PathBuf>,
+        /// Clean databases not opened or modified for at least this many days
+        #[arg(long, value_name = "DAYS", conflicts_with_all = ["project", "all"])]
+        older_than: Option<u64>,
+        /// Clean all recorded Atlas databases
+        #[arg(long, conflicts_with_all = ["project", "older_than"])]
+        all: bool,
+        /// Also clean matching recorded shared CAS cache directories (--cas-dir)
+        #[arg(long)]
+        include_cas: bool,
+        /// Show what would be deleted without removing any files or modifying the registry
+        #[arg(long)]
+        dry_run: bool,
+        /// Delete even if a live Atlas process appears to hold a lock on the database
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[cfg(test)]
+mod store_cli_tests {
+    use super::*;
+
+    #[test]
+    fn store_subcommands_parse_defaults_and_options() {
+        let default_store = Cli::try_parse_from(["atlas", "store"]).expect("bare atlas store");
+        assert!(matches!(
+            default_store.command,
+            Some(Commands::Store {
+                registry: None,
+                action: None
+            })
+        ));
+
+        let stats = Cli::try_parse_from(["atlas", "store", "--registry", "/tmp/reg", "stats"])
+            .expect("store stats with registry");
+        assert!(matches!(
+            stats.command,
+            Some(Commands::Store {
+                registry: Some(ref p),
+                action: Some(StoreCommands::Stats),
+            }) if p == std::path::Path::new("/tmp/reg")
+        ));
+
+        let clean = Cli::try_parse_from([
+            "atlas",
+            "store",
+            "clean",
+            "--all",
+            "--include-cas",
+            "--dry-run",
+            "--force",
+        ])
+        .expect("store clean flags");
+        assert!(matches!(
+            clean.command,
+            Some(Commands::Store {
+                action: Some(StoreCommands::Clean {
+                    project: None,
+                    older_than: None,
+                    all: true,
+                    include_cas: true,
+                    dry_run: true,
+                    force: true,
+                }),
+                ..
+            })
+        ));
+
+        // Conflicting selectors must be rejected by clap.
+        assert!(
+            Cli::try_parse_from(["atlas", "store", "clean", "--all", "--older-than", "7"]).is_err()
+        );
+    }
 }
 
 #[cfg(all(test, feature = "mcp"))]

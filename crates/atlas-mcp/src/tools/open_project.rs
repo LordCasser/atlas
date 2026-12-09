@@ -824,6 +824,8 @@ fn open_active_project_on_disk(
         .reset_focus_session_state()
         .map_err(|e| open_error(&format!("Failed to reset stale focus session state: {e:#}")))?;
 
+    atlas_engine::StoreRegistry::record_db_best_effort(&db_path, Some(canonical));
+
     let active = ActiveProject::new_with_cas(store, canonical.to_path_buf(), cas_cache)
         .map_err(|e| open_error(&format!("Failed to construct ActiveProject: {e:#}")))?;
 

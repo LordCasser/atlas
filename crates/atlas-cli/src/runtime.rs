@@ -79,6 +79,8 @@ impl CommandContext {
                 .context("Failed to initialize database schema")?;
         }
 
+        atlas_engine::StoreRegistry::record_db_best_effort(ws.db_path(), Some(ws.root()));
+
         Ok(Self {
             root: ws.root().to_path_buf(),
             workspace: ws,
@@ -134,6 +136,8 @@ impl CommandContext {
                 .init_schema()
                 .context("Failed to initialize database schema")?;
         }
+
+        atlas_engine::StoreRegistry::record_db_best_effort(ws.db_path(), Some(ws.root()));
 
         Ok(Self {
             root: ws.root().to_path_buf(),

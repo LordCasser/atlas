@@ -67,6 +67,10 @@ fn main() -> anyhow::Result<()> {
             let _span = tracing::info_span!("files", project = %project).entered();
             atlas_cli::commands::files::run(&project)?;
         }
+        Commands::Store { registry, action } => {
+            let _span = tracing::info_span!("store").entered();
+            atlas_cli::commands::store::run(registry, action)?;
+        }
         #[cfg(feature = "mcp")]
         Commands::Mcp {
             project,

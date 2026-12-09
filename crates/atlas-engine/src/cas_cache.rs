@@ -120,6 +120,7 @@ impl CasCache {
         let facts_dir = config.dir.join("facts");
         fs::create_dir_all(&facts_dir)
             .with_context(|| format!("failed to create CAS facts dir {}", facts_dir.display()))?;
+        crate::StoreRegistry::record_cas_dir_best_effort(&config.dir);
         let extractor_version = compute_extractor_version();
         Ok(Self {
             dir: config.dir,

@@ -100,6 +100,13 @@ evidence-backed language precision and explicitly versioned persisted semantics.
 - Publish verified performance baselines. ✅ Done: `docs/performance.md`
   includes the 2026-07-08 release-mode Atlas self-index smoke baseline on a
   clean `git archive HEAD` checkout, plus historical large-project baselines.
+- Track created Atlas databases in `~/.atlas-store` and provide CLI disk usage /
+  cleanup management (`atlas store`). ✅ Done: CLI (`index`/`sync`/TUI), MCP
+  `project(action="open")`, and shared `--cas-dir` record deduplicated entries
+  atomically and fail-open into `~/.atlas-store` (overridable via
+  `ATLAS_STORE_REGISTRY`); `atlas store` (`list` / `stats` / `prune` / `clean`)
+  reports `.db` + `-wal`/`-shm` + `.corrupt.*` + CAS disk usage and safely cleans
+  selected, stale, or aged databases with active-lock checks and `--dry-run`.
 
 ### 1.5 MCP 2026-07-28 adoption
 

@@ -128,6 +128,7 @@ project root. The MCP server uses the client's current working directory.
 | `atlas status` | Show file, symbol, edge, database, and capability statistics. |
 | `atlas doctor` | Check schema, SQLite/FTS5, grammar, and capability readiness. |
 | `atlas files` | List indexed files with language and parse status. |
+| `atlas store` | Inspect, prune, and clean recorded Atlas databases and shared CAS disk usage tracked in `~/.atlas-store` (`list` \| `stats` \| `prune` \| `clean`). |
 | `atlas mcp` | Start the stdio MCP server. Requires the `mcp` Cargo feature. |
 
 ## MCP server

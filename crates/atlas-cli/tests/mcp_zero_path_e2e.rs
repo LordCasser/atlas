@@ -24,6 +24,7 @@ impl McpStdioClient {
         let mut child = Command::new(env!("CARGO_BIN_EXE_atlas"))
             .arg("mcp")
             .env("PATH", "")
+            .env("ATLAS_STORE_REGISTRY", "off")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

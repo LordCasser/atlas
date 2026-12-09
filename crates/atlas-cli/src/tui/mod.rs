@@ -116,6 +116,10 @@ fn open_initialized_store(db_path: &Path) -> anyhow::Result<Arc<Store>> {
     store
         .init_schema()
         .with_context(|| format!("Failed to initialize schema at {}", db_path.display()))?;
+    atlas_engine::StoreRegistry::record_db_best_effort(
+        db_path,
+        db_path.parent().and_then(Path::parent),
+    );
     Ok(store)
 }
 

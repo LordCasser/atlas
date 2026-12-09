@@ -15,6 +15,7 @@ fn atlas_binary() -> &'static str {
 
 fn run_atlas_raw(project: &Path, args: &[&str]) -> Output {
     Command::new(atlas_binary())
+        .env("ATLAS_STORE_REGISTRY", "off")
         .args(args)
         .arg("--project")
         .arg(project)

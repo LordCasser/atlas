@@ -1350,7 +1350,9 @@ Progress token 只影响观测通道，不改变终态策略：
   不对序列化文本做 25KB 字节切片。
 
 ### 11.4 CLI
-核心命令：`status`, `doctor`, `index`, `sync`, `files`, `mcp`。其中 `atlas mcp` 额外提供单进程多项目与共享 CAS 参数：`--max-open-projects`（默认 4，1..=64）、`--max-concurrent-calls`（默认 4，1..=64）、`--sqlite-cache-mb`（默认 16，4..=512）、`--sqlite-mmap-mb`（默认 64，0..=1024，0 关闭）、`--idle-snapshot-evict-secs`（默认 300，0 关闭）、`--cas-dir <PATH>` 与 `--cas-max-mb`（默认 1024，0 无上限）。
+核心命令：`status`, `doctor`, `index`, `sync`, `files`, `store`, `mcp`。其中：
+- `atlas store`（`list` 默认、`stats`、`prune`、`clean`）基于用户级注册表 `~/.atlas-store`（可通过 `ATLAS_STORE_REGISTRY` 覆盖或关闭；CLI `index`/`sync`/TUI、MCP `project(action="open")` 与 `--cas-dir` 在创建/打开持久化库时以原子锁写 + fail-open 方式自动登记）统计全部 Atlas 数据库（含 `.db` / `-wal` / `-shm` / `.corrupt.*`）与共享 CAS 目录的磁盘占用，并在校验活跃进程锁后安全清理指定项目、超时未用或全部数据库。
+- `atlas mcp` 额外提供单进程多项目与共享 CAS 参数：`--max-open-projects`（默认 4，1..=64）、`--max-concurrent-calls`（默认 4，1..=64）、`--sqlite-cache-mb`（默认 16，4..=512）、`--sqlite-mmap-mb`（默认 64，0..=1024，0 关闭）、`--idle-snapshot-evict-secs`（默认 300，0 关闭）、`--cas-dir <PATH>` 与 `--cas-max-mb`（默认 1024，0 无上限）。
 
 裸 `atlas` 启动交互式 TUI，使用当前目录的 `.atlas/atlas.db`。如果没有可用 DB
 或 schema 初始化失败，`atlas` 会先保留不可用 DB 为 `.corrupt.<timestamp>` 备份，
@@ -1495,7 +1497,7 @@ frontend/grammar 可用性和 capability profile。承载语言 feature 的 work
   Atlas `FileId`。Corpus/blob 消费者只复用无 DB 的低层 extraction API（`extract_file_with_policy` /
   `PostExtractPolicy`、`CancelCheck`），并显式传入自己的 blob-centric `FileId`、parser path、
   source/hash、`ExtractionMode` 与 `PostExtractPolicy`；不得绕过 `SourcePath` 把绝对路径喂给高层 facade。
-- `atlas-engine` 同时导出 `StoreOpenOptions`、`CasCache`、`CasCacheConfig`、`DeltaRefreshUpsert` 与 `DeltaRefreshOutcome` 供受控资源预算、跨 worktree `FileFacts` CAS 复用与增量刷新调用，不破坏无 pipeline 内部机制泄露的 facade 约束。
+- `atlas-engine` 同时导出 `StoreOpenOptions`、`StoreRegistry`、`CasCache`、`CasCacheConfig`、`DeltaRefreshUpsert` 与 `DeltaRefreshOutcome` 供受控资源预算、全局库登记、跨 worktree `FileFacts` CAS 复用与增量刷新调用，不破坏无 pipeline 内部机制泄露的 facade 约束。
 
 ## 15. 相关文档
 

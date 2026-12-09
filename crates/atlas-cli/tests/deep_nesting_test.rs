@@ -144,6 +144,7 @@ fn test_index_deep_nested_typescript_no_stack_overflow() {
     // Run atlas index --analysis full
     let atlas = atlas_binary();
     let output = Command::new(&atlas)
+        .env("ATLAS_STORE_REGISTRY", "off")
         .args(["index", "--analysis", "full"])
         .current_dir(root)
         .output()
@@ -195,6 +196,7 @@ fn test_index_deep_nested_java_no_stack_overflow() {
 
     let atlas = atlas_binary();
     let output = Command::new(&atlas)
+        .env("ATLAS_STORE_REGISTRY", "off")
         .args(["index", "--analysis", "full"])
         .current_dir(root)
         .output()
@@ -235,6 +237,7 @@ fn test_index_deep_nested_with_analysis_modes() {
 
         let atlas = atlas_binary();
         let output = Command::new(&atlas)
+            .env("ATLAS_STORE_REGISTRY", "off")
             .args(["index", "--analysis", mode_name])
             .current_dir(root)
             .output()
